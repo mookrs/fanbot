@@ -24,7 +24,7 @@ func runAuth(args []string, stdin io.Reader, stdout, stderr io.Writer, hc *http.
 	fs.SetOutput(stderr)
 
 	configPath := fs.String("config", "config.yaml", "path to YAML configuration file")
-	oauthBaseURL := fs.String("oauth-base-url", "", "optional Fanfou OAuth base URL (default https://fanfou.com)")
+	oauthBaseURL := fs.String("oauth-base-url", "http://fanfou.com", "Fanfou OAuth token base URL (Fanfou verifies signatures against http://fanfou.com)")
 	mobile := fs.Bool("mobile", false, "use mobile authorize URL (m.fanfou.com)")
 	writeConfig := fs.Bool("write", false, "write access_token and access_secret back into the config file")
 
@@ -68,6 +68,9 @@ func runAuth(args []string, stdin io.Reader, stdout, stderr io.Writer, hc *http.
 	authURL := auth.AuthorizeURL(reqToken, "oob")
 	if *mobile {
 		authURL = auth.MobileAuthorizeURL(reqToken, "oob")
+	} else if strings.HasPrefix(authURL, "http://fanfou.com/") {
+		// Keep the interactive browser login page on HTTPS even though token signing uses http://fanfou.com.
+		authURL = "https://" + strings.TrimPrefix(authURL, "http://")
 	}
 
 	_, _ = fmt.Fprintln(stdout, "请在浏览器打开以下链接并完成授权：")
@@ -88,13 +91,7 @@ func runAuth(args []string, stdin io.Reader, stdout, stderr io.Writer, hc *http.
 	}
 
 	// Best-effort account verification so the user can confirm which account was authorized.
-	verifyOpts := []fanfou.ClientOption{}
-	if cfg.Fanfou.APIBaseURL != "" {
-		verifyOpts = append(verifyOpts, fanfou.WithBaseURL(cfg.Fanfou.APIBaseURL))
-	}
-	if cfg.Fanfou.SignatureBaseURL != "" {
-		verifyOpts = append(verifyOpts, fanfou.WithSignatureBaseURL(cfg.Fanfou.SignatureBaseURL))
-	}
+	verifyOpts := fanfouClientOptions(cfg.Fanfou, nil)
 	if user, verifyErr := auth.Client(accessToken, verifyOpts...).Account.VerifyCredentials(ctx, fanfou.ShowParams{}); verifyErr == nil {
 		_, _ = fmt.Fprintf(stdout, "\n授权成功：%s (%s)\n", user.Name, user.ID)
 	} else {

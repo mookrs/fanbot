@@ -162,20 +162,30 @@ func runJandanPic(args []string, stderr io.Writer) error {
 	return nil
 }
 
-func newFanfouClient(cfg config.FanfouConfig) *fanfou.Client {
-	opts := []fanfou.ClientOption{
-		fanfou.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}),
+func fanfouClientOptions(cfg config.FanfouConfig, hc *http.Client) []fanfou.ClientOption {
+	var opts []fanfou.ClientOption
+	if hc != nil {
+		opts = append(opts, fanfou.WithHTTPClient(hc))
 	}
 	if cfg.APIBaseURL != "" {
 		opts = append(opts, fanfou.WithBaseURL(cfg.APIBaseURL))
 	}
-	if cfg.SignatureBaseURL != "" {
-		opts = append(opts, fanfou.WithSignatureBaseURL(cfg.SignatureBaseURL))
+	sigBase := cfg.SignatureBaseURL
+	if sigBase == "" && (cfg.APIBaseURL == "" || strings.TrimRight(cfg.APIBaseURL, "/") == "https://api.fanfou.com") {
+		// Fanfou terminates TLS at nginx and verifies OAuth signatures against http://api.fanfou.com.
+		sigBase = "http://api.fanfou.com"
 	}
+	if sigBase != "" {
+		opts = append(opts, fanfou.WithSignatureBaseURL(sigBase))
+	}
+	return opts
+}
+
+func newFanfouClient(cfg config.FanfouConfig) *fanfou.Client {
 	return fanfou.New(
 		fanfou.Credentials{Key: cfg.ConsumerKey, Secret: cfg.ConsumerSecret},
 		fanfou.Credentials{Key: cfg.AccessToken, Secret: cfg.AccessSecret},
-		opts...,
+		fanfouClientOptions(cfg, &http.Client{Timeout: 30 * time.Second})...,
 	)
 }
 

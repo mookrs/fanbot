@@ -31,11 +31,13 @@ fanfou:
 	require.NoError(t, os.WriteFile(cfgPath, []byte(raw), 0o600))
 
 	var gotVerifier string
+	var gotReqScheme string
 	hc := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
 			switch req.URL.Path {
 			case "/oauth/request_token":
+				gotReqScheme = req.URL.Scheme
 				_, _ = rec.WriteString("oauth_token=req-key&oauth_token_secret=req-sec")
 			case "/oauth/access_token":
 				gotVerifier = req.URL.Query().Get("oauth_verifier")
@@ -58,6 +60,7 @@ fanfou:
 	err := runAuth([]string{"-config", cfgPath, "-write"}, stdin, &stdout, &stderr, hc)
 	require.NoError(t, err)
 
+	assert.Equal(t, "http", gotReqScheme)
 	assert.Equal(t, "987654", gotVerifier)
 	out := stdout.String()
 	assert.Contains(t, out, "https://fanfou.com/oauth/authorize?")
