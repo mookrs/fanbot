@@ -98,14 +98,22 @@ func overrideString(dst *string, envKey string) {
 	}
 }
 
+// ValidateConsumer checks only the Fanfou consumer credentials required for OAuth.
+func (c Config) ValidateConsumer() error {
+	if strings.TrimSpace(c.Fanfou.ConsumerKey) == "" {
+		return errors.New("fanfou.consumer_key is required")
+	}
+	if strings.TrimSpace(c.Fanfou.ConsumerSecret) == "" {
+		return errors.New("fanfou.consumer_secret is required")
+	}
+	return nil
+}
+
 // Validate checks required fields and numeric/duration bounds.
 func (c Config) Validate(dryRun bool) error {
 	if !dryRun {
-		if strings.TrimSpace(c.Fanfou.ConsumerKey) == "" {
-			return errors.New("fanfou.consumer_key is required")
-		}
-		if strings.TrimSpace(c.Fanfou.ConsumerSecret) == "" {
-			return errors.New("fanfou.consumer_secret is required")
+		if err := c.ValidateConsumer(); err != nil {
+			return err
 		}
 		if strings.TrimSpace(c.Fanfou.AccessToken) == "" {
 			return errors.New("fanfou.access_token is required")
@@ -153,4 +161,82 @@ func (c Config) Validate(dryRun bool) error {
 		return errors.New("jandan_pic.xx_weight must be non-negative")
 	}
 	return nil
+}
+
+// UpdateAccessToken updates fanfou.access_token and fanfou.access_secret in the YAML file at path
+// while preserving comments and other keys.
+func UpdateAccessToken(path, accessToken, accessSecret string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("config path is empty")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{
+				{Kind: yaml.MappingNode},
+			},
+		}
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return fmt.Errorf("config %s root is not a YAML mapping", path)
+	}
+
+	fanfouNode := ensureMappingValue(root, "fanfou")
+	if fanfouNode.Kind != yaml.MappingNode {
+		return fmt.Errorf("config %s fanfou section is not a YAML mapping", path)
+	}
+	setScalarValue(fanfouNode, "access_token", accessToken)
+	setScalarValue(fanfouNode, "access_secret", accessSecret)
+
+	var out strings.Builder
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return fmt.Errorf("encode config %s: %w", path, err)
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("finalize config %s: %w", path, err)
+	}
+
+	if err := os.WriteFile(path, []byte(out.String()), 0o600); err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
+	}
+	return nil
+}
+
+func ensureMappingValue(mapping *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return mapping.Content[i+1]
+		}
+	}
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+	valNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapping.Content = append(mapping.Content, keyNode, valNode)
+	return valNode
+}
+
+func setScalarValue(mapping *yaml.Node, key, val string) {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			mapping.Content[i+1].Kind = yaml.ScalarNode
+			mapping.Content[i+1].Tag = "!!str"
+			mapping.Content[i+1].Value = val
+			return
+		}
+	}
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+	valNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val}
+	mapping.Content = append(mapping.Content, keyNode, valNode)
 }

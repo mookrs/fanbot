@@ -80,3 +80,35 @@ jandan_pic:
 		require.ErrorContains(t, cfg.Validate(true), "entry_interval")
 	})
 }
+
+func TestConfig_ValidateConsumerAndUpdateAccessToken(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	raw := `# top comment
+fanfou:
+  consumer_key: "ck"
+  consumer_secret: "cs"
+  access_token: ""
+  access_secret: ""
+jandan_pic:
+  crawl_pages: 5
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(raw), 0o600))
+
+	cfg, err := config.Load(cfgPath)
+	require.NoError(t, err)
+	require.NoError(t, cfg.ValidateConsumer())
+
+	require.NoError(t, config.UpdateAccessToken(cfgPath, "new-token", "new-secret"))
+
+	updatedBytes, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedBytes), "# top comment")
+
+	reloaded, err := config.Load(cfgPath)
+	require.NoError(t, err)
+	assert.Equal(t, "ck", reloaded.Fanfou.ConsumerKey)
+	assert.Equal(t, "cs", reloaded.Fanfou.ConsumerSecret)
+	assert.Equal(t, "new-token", reloaded.Fanfou.AccessToken)
+	assert.Equal(t, "new-secret", reloaded.Fanfou.AccessSecret)
+	assert.Equal(t, 5, reloaded.JandanPic.CrawlPages)
+}

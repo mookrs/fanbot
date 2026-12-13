@@ -23,19 +23,21 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Stderr); err != nil {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "fanbot: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stderr io.Writer) error {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return errors.New("subcommand required")
 	}
 
 	switch args[0] {
+	case "auth":
+		return runAuth(args[1:], stdin, stdout, stderr, nil)
 	case "jandan-pic":
 		return runJandanPic(args[1:], stderr)
 	case "-h", "--help", "help":
@@ -51,6 +53,7 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: fanbot <command> [flags]")
 	_, _ = fmt.Fprintln(w, "")
 	_, _ = fmt.Fprintln(w, "Commands:")
+	_, _ = fmt.Fprintln(w, "  auth          Obtain Fanfou OAuth access token interactively")
 	_, _ = fmt.Fprintln(w, "  jandan-pic    Run the Jandan pic bot daemon")
 }
 
