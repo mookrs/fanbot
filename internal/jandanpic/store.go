@@ -53,7 +53,7 @@ type QueuedEntry struct {
 	Text       string
 	OO         int
 	XX         int
-	PostedAt   time.Time
+	CreatedAt  time.Time
 	EnqueuedAt time.Time
 	State      EntryState
 	Pictures   []Picture
@@ -160,7 +160,7 @@ func (s *SQLiteStore) Close() error {
 // It deduplicates by both Entry ID and normalized Picture URL.
 // Returns (true, nil) if the Entry was queued, or (false, nil) if skipped as duplicate.
 func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, error) {
-	if entry.ID <= 0 || len(entry.ImageURLs) == 0 {
+	if entry.ID <= 0 || len(entry.PictureURLs) == 0 {
 		return false, nil
 	}
 
@@ -183,10 +183,10 @@ func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, er
 		url  string
 		norm string
 	}
-	seenInBatch := make(map[string]struct{}, len(entry.ImageURLs))
-	newPics := make([]candidatePic, 0, len(entry.ImageURLs))
-	for _, rawURL := range entry.ImageURLs {
-		norm := jandan.NormalizeImageURL(rawURL)
+	seenInBatch := make(map[string]struct{}, len(entry.PictureURLs))
+	newPics := make([]candidatePic, 0, len(entry.PictureURLs))
+	for _, rawURL := range entry.PictureURLs {
+		norm := jandan.NormalizePictureURL(rawURL)
 		if norm == "" {
 			continue
 		}
@@ -211,15 +211,15 @@ func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, er
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	postedAt := ""
-	if !entry.PostedAt.IsZero() {
-		postedAt = entry.PostedAt.UTC().Format(time.RFC3339)
+	createdAt := ""
+	if !entry.CreatedAt.IsZero() {
+		createdAt = entry.CreatedAt.UTC().Format(time.RFC3339)
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO entries (entry_id, author, text, oo, xx, posted_at, enqueued_at, state)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.ID, entry.Author, entry.Text, entry.OO, entry.XX, postedAt, now, string(EntryPending),
+		entry.ID, entry.Author, entry.Text, entry.OO, entry.XX, createdAt, now, string(EntryPending),
 	); err != nil {
 		return false, fmt.Errorf("insert entry %d: %w", entry.ID, err)
 	}
@@ -268,7 +268,7 @@ func (s *SQLiteStore) NextPendingEntry(ctx context.Context) (*QueuedEntry, error
 	e.State = EntryState(stateStr)
 	if postedStr != "" {
 		if t, parseErr := time.Parse(time.RFC3339, postedStr); parseErr == nil {
-			e.PostedAt = t
+			e.CreatedAt = t
 		}
 	}
 	if t, parseErr := time.Parse(time.RFC3339Nano, enqueuedStr); parseErr == nil {

@@ -9,7 +9,7 @@ type Scorer interface {
 }
 
 // ThresholdScorer mirrors the legacy fanbot scoring rule:
-// accept iff len(ImageURLs) > 0, OO >= MinOO, and XX*XXWeight <= OO.
+// accept iff len(PictureURLs) > 0, OO >= MinOO, and XX*XXWeight <= OO.
 type ThresholdScorer struct {
 	MinOO    int
 	XXWeight int
@@ -25,7 +25,7 @@ func NewThresholdScorer(minOO, xxWeight int) ThresholdScorer {
 
 // Accept reports whether entry satisfies the score thresholds.
 func (s ThresholdScorer) Accept(entry jandan.Entry) bool {
-	if len(entry.ImageURLs) == 0 {
+	if len(entry.PictureURLs) == 0 {
 		return false
 	}
 	if entry.OO < s.MinOO {

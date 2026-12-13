@@ -93,7 +93,7 @@ func (c *Crawler) CrawlOnce(ctx context.Context) (CrawlStats, error) {
 	var stats CrawlStats
 	seen := make(map[int64]jandan.Entry)
 
-	firstPage, err := c.source.FetchPage(ctx, 0)
+	firstPage, err := c.source.LoadPage(ctx, 0)
 	if err != nil {
 		return stats, fmt.Errorf("fetch latest page: %w", err)
 	}
@@ -107,7 +107,7 @@ func (c *Crawler) CrawlOnce(ctx context.Context) (CrawlStats, error) {
 			fetchErr = err
 			break
 		}
-		p, err := c.source.FetchPage(ctx, nextPage)
+		p, err := c.source.LoadPage(ctx, nextPage)
 		if err != nil {
 			fetchErr = fmt.Errorf("fetch page %d: %w", nextPage, err)
 			break

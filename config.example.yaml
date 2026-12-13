@@ -29,7 +29,7 @@ jandan_pic:
 
   # Publisher pacing
   entry_interval: "5m"
-  image_interval: "10s"
+  picture_interval: "10s"
   idle_interval: "15s"
 
   # Transient failure retries

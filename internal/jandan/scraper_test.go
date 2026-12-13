@@ -89,10 +89,10 @@ const sampleNumberedPageHTML = `<!DOCTYPE html>
 </body>
 </html>`
 
-func TestScraper_FetchPage(t *testing.T) {
+func TestScraper_LoadPage(t *testing.T) {
 	t.Parallel()
 
-	t.Run("fetches latest page and parses entries with intra-entry dedup", func(t *testing.T) {
+	t.Run("loads latest page and parses entries with intra-entry dedup", func(t *testing.T) {
 		t.Parallel()
 		var gotPath string
 		var gotUA string
@@ -109,7 +109,7 @@ func TestScraper_FetchPage(t *testing.T) {
 			jandan.WithUserAgent("fanbot-test/1.0"),
 		)
 
-		page, err := scraper.FetchPage(context.Background(), 0)
+		page, err := scraper.LoadPage(context.Background(), 0)
 		require.NoError(t, err)
 		assert.Equal(t, "/pic", gotPath)
 		assert.Equal(t, "fanbot-test/1.0", gotUA)
@@ -124,8 +124,8 @@ func TestScraper_FetchPage(t *testing.T) {
 		assert.Equal(t, 18, first.OO)
 		assert.Equal(t, 1, first.XX)
 		wantTime, _ := time.Parse(time.RFC3339, "2026-12-13T16:34:03+08:00")
-		assert.True(t, first.PostedAt.Equal(wantTime))
-		assert.Equal(t, []string{"https://img.wangmoyu.com/mw600/f759a7.gif"}, first.ImageURLs)
+		assert.True(t, first.CreatedAt.Equal(wantTime))
+		assert.Equal(t, []string{"https://img.wangmoyu.com/mw600/f759a7.gif"}, first.PictureURLs)
 
 		second := page.Entries[1]
 		assert.Equal(t, int64(6261434), second.ID)
@@ -133,10 +133,10 @@ func TestScraper_FetchPage(t *testing.T) {
 		assert.Equal(t, []string{
 			"https://img.wangmoyu.com/mw600/a1.jpg",
 			"https://img.wangmoyu.com/mw600/a2.png",
-		}, second.ImageURLs)
+		}, second.PictureURLs)
 	})
 
-	t.Run("fetches numbered page and merges images field", func(t *testing.T) {
+	t.Run("loads numbered page and merges images field", func(t *testing.T) {
 		t.Parallel()
 		var gotPath string
 		hc := newTestHTTPClient(func(w http.ResponseWriter, r *http.Request) {
@@ -145,14 +145,14 @@ func TestScraper_FetchPage(t *testing.T) {
 		})
 
 		scraper := jandan.NewScraper(jandan.WithBaseURL("https://jandan.example"), jandan.WithHTTPClient(hc))
-		page, err := scraper.FetchPage(context.Background(), 8864)
+		page, err := scraper.LoadPage(context.Background(), 8864)
 		require.NoError(t, err)
 		assert.Equal(t, "/pic/page/8864", gotPath)
 		assert.Equal(t, 8864, page.CurrentPage)
 		assert.Equal(t, 8865, page.TotalPages)
 		require.Len(t, page.Entries, 1)
 		assert.Equal(t, "配文", page.Entries[0].Text)
-		assert.Equal(t, []string{"https://img.wangmoyu.com/mw600/from-images.jpg"}, page.Entries[0].ImageURLs)
+		assert.Equal(t, []string{"https://img.wangmoyu.com/mw600/from-images.jpg"}, page.Entries[0].PictureURLs)
 	})
 
 	t.Run("returns error on non-200 status", func(t *testing.T) {
@@ -162,7 +162,7 @@ func TestScraper_FetchPage(t *testing.T) {
 		})
 
 		scraper := jandan.NewScraper(jandan.WithBaseURL("https://jandan.example"), jandan.WithHTTPClient(hc))
-		_, err := scraper.FetchPage(context.Background(), 0)
+		_, err := scraper.LoadPage(context.Background(), 0)
 		require.ErrorContains(t, err, "unexpected status 503")
 	})
 
@@ -173,12 +173,12 @@ func TestScraper_FetchPage(t *testing.T) {
 		})
 
 		scraper := jandan.NewScraper(jandan.WithBaseURL("https://jandan.example"), jandan.WithHTTPClient(hc))
-		_, err := scraper.FetchPage(context.Background(), 0)
+		_, err := scraper.LoadPage(context.Background(), 0)
 		require.ErrorContains(t, err, "__NUXT_DATA__")
 	})
 }
 
-func TestImageURLHelpers(t *testing.T) {
+func TestPictureURLHelpers(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -221,9 +221,9 @@ func TestImageURLHelpers(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.wantNorm, jandan.NormalizeImageURL(tt.raw))
-			assert.Equal(t, tt.wantLarge, jandan.LargeImageURL(tt.raw))
-			assert.Equal(t, tt.wantMedium, jandan.MediumImageURL(tt.raw))
+			assert.Equal(t, tt.wantNorm, jandan.NormalizePictureURL(tt.raw))
+			assert.Equal(t, tt.wantLarge, jandan.LargePictureURL(tt.raw))
+			assert.Equal(t, tt.wantMedium, jandan.MediumPictureURL(tt.raw))
 		})
 	}
 }

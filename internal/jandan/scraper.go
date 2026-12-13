@@ -1,4 +1,4 @@
-// Package jandan fetches and parses Jandan pic entries.
+// Package jandan retrieves and parses Jandan pic Entries.
 package jandan
 
 import (
@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,30 +17,24 @@ import (
 )
 
 const (
-	defaultBaseURL   = "https://jandan.net"
-	defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	maxPageBytes     = 10 << 20 // 10 MiB
-	maxResolveDepth  = 16
+	// DefaultUserAgent is the default browser-like User-Agent used for Jandan requests.
+	DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+	defaultBaseURL  = "https://jandan.net"
+	maxPageBytes    = 10 << 20 // 10 MiB
+	maxDrainBytes   = 4 << 10  // 4 KiB
+	maxResolveDepth = 16
 )
 
-var sizePathSegments = []string{
-	"/mw600/",
-	"/mw1024/",
-	"/large/",
-	"/thumb180/",
-	"/orj360/",
-	"/bmiddle/",
-}
-
-// Entry represents a single post in the Jandan pic section.
+// Entry represents a single Jandan pic submission.
 type Entry struct {
-	ID        int64
-	Author    string
-	Text      string
-	OO        int
-	XX        int
-	PostedAt  time.Time
-	ImageURLs []string
+	ID          int64
+	Author      string
+	Text        string
+	OO          int
+	XX          int
+	CreatedAt   time.Time
+	PictureURLs []string
 }
 
 // Page represents one paginated response from Jandan pic.
@@ -51,13 +44,13 @@ type Page struct {
 	Entries     []Entry
 }
 
-// Source fetches pages of Jandan pic entries.
+// Source loads pages of Jandan pic Entries.
 // A page <= 0 requests the latest page (/pic).
 type Source interface {
-	FetchPage(ctx context.Context, page int) (Page, error)
+	LoadPage(ctx context.Context, page int) (Page, error)
 }
 
-// Scraper fetches Jandan pic pages over HTTP and parses the Nuxt SSR payload.
+// Scraper loads Jandan pic pages over HTTP and parses the Nuxt SSR payload.
 type Scraper struct {
 	baseURL    string
 	httpClient *http.Client
@@ -99,7 +92,7 @@ func NewScraper(opts ...ScraperOption) *Scraper {
 	s := &Scraper{
 		baseURL:    defaultBaseURL,
 		httpClient: &http.Client{Timeout: 15 * time.Second},
-		userAgent:  defaultUserAgent,
+		userAgent:  DefaultUserAgent,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -107,9 +100,9 @@ func NewScraper(opts ...ScraperOption) *Scraper {
 	return s
 }
 
-// FetchPage retrieves and parses a Jandan pic page.
-// Passing page <= 0 fetches the latest page (/pic); otherwise /pic/page/{page}.
-func (s *Scraper) FetchPage(ctx context.Context, page int) (Page, error) {
+// LoadPage retrieves and parses a Jandan pic page.
+// Passing page <= 0 loads the latest page (/pic); otherwise /pic/page/{page}.
+func (s *Scraper) LoadPage(ctx context.Context, page int) (Page, error) {
 	targetURL := s.baseURL + "/pic"
 	if page > 0 {
 		targetURL = fmt.Sprintf("%s/pic/page/%d", s.baseURL, page)
@@ -124,15 +117,15 @@ func (s *Scraper) FetchPage(ctx context.Context, page int) (Page, error) {
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return Page{}, fmt.Errorf("fetch jandan page %s: %w", targetURL, err)
+		return Page{}, fmt.Errorf("load jandan page %s: %w", targetURL, err)
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		_ = resp.Body.Close()
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return Page{}, fmt.Errorf("fetch jandan page %s: unexpected status %d", targetURL, resp.StatusCode)
+		return Page{}, fmt.Errorf("load jandan page %s: unexpected status %d", targetURL, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPageBytes))
@@ -150,59 +143,6 @@ func (s *Scraper) FetchPage(ctx context.Context, page int) (Page, error) {
 		return Page{}, fmt.Errorf("decode jandan nuxt payload %s: %w", targetURL, err)
 	}
 	return parsed, nil
-}
-
-// NormalizeImageURL produces a canonical deduplication key for a Jandan image URL.
-// It normalizes scheme to https, strips fragments, and unifies known CDN size segments.
-func NormalizeImageURL(raw string) string {
-	return rewriteImageSize(raw, "/large/")
-}
-
-// LargeImageURL returns the full-resolution URL variant when a known CDN size segment is present.
-func LargeImageURL(raw string) string {
-	return rewriteImageSize(raw, "/large/")
-}
-
-// MediumImageURL returns the mw600 URL variant when a known CDN size segment is present.
-func MediumImageURL(raw string) string {
-	return rewriteImageSize(raw, "/mw600/")
-}
-
-func ensureHTTPS(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if strings.HasPrefix(raw, "//") {
-		raw = "https:" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	if u.Scheme == "http" {
-		u.Scheme = "https"
-	}
-	u.Fragment = ""
-	return u.String()
-}
-
-func rewriteImageSize(raw, targetSegment string) string {
-	normalized := ensureHTTPS(raw)
-	if normalized == "" {
-		return ""
-	}
-	u, err := url.Parse(normalized)
-	if err != nil {
-		return normalized
-	}
-	for _, seg := range sizePathSegments {
-		if strings.Contains(u.Path, seg) {
-			u.Path = strings.Replace(u.Path, seg, targetSegment, 1)
-			break
-		}
-	}
-	return u.String()
 }
 
 func extractNuxtData(docBytes []byte) ([]byte, error) {
@@ -293,8 +233,8 @@ func decodeNuxtPicPage(raw []byte) (Page, error) {
 
 	rawList, _ := picData["list"].([]any)
 	entries := make([]Entry, 0, len(rawList))
-	for _, item := range rawList {
-		m, ok := item.(map[string]any)
+	for _, rawEntry := range rawList {
+		m, ok := rawEntry.(map[string]any)
 		if !ok {
 			continue
 		}
@@ -315,28 +255,28 @@ func decodeEntry(m map[string]any) (Entry, bool) {
 	}
 
 	contentHTML, _ := m["content"].(string)
-	text, contentImages := parseEntryContent(contentHTML)
+	text, contentPictures := parseEntryContent(contentHTML)
 
-	extraImages := extractStringSlice(m["images"])
-	mergedImages := deduplicateURLs(append(contentImages, extraImages...))
+	extraPictures := extractStringSlice(m["images"])
+	mergedPictures := deduplicateURLs(append(contentPictures, extraPictures...))
 
-	var postedAt time.Time
+	var createdAt time.Time
 	if rawDate, ok := m["date_gmt"].(string); ok && rawDate != "" {
 		if t, err := time.Parse(time.RFC3339, rawDate); err == nil {
-			postedAt = t
+			createdAt = t
 		}
 	}
 
 	author, _ := m["author"].(string)
 
 	return Entry{
-		ID:        id,
-		Author:    author,
-		Text:      text,
-		OO:        asInt(m["vote_positive"]),
-		XX:        asInt(m["vote_negative"]),
-		PostedAt:  postedAt,
-		ImageURLs: mergedImages,
+		ID:          id,
+		Author:      author,
+		Text:        text,
+		OO:          asInt(m["vote_positive"]),
+		XX:          asInt(m["vote_negative"]),
+		CreatedAt:   createdAt,
+		PictureURLs: mergedPictures,
 	}, true
 }
 
@@ -347,7 +287,7 @@ func parseEntryContent(fragment string) (string, []string) {
 	}
 
 	var textParts []string
-	var imgs []string
+	var pictureURLs []string
 
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
@@ -362,7 +302,7 @@ func parseEntryContent(fragment string) (string, []string) {
 				for _, attr := range n.Attr {
 					if attr.Key == "src" {
 						if u := ensureHTTPS(attr.Val); u != "" {
-							imgs = append(imgs, u)
+							pictureURLs = append(pictureURLs, u)
 						}
 						break
 					}
@@ -375,7 +315,7 @@ func parseEntryContent(fragment string) (string, []string) {
 	}
 	walk(doc)
 
-	return strings.TrimSpace(strings.Join(textParts, " ")), imgs
+	return strings.TrimSpace(strings.Join(textParts, " ")), pictureURLs
 }
 
 func deduplicateURLs(rawURLs []string) []string {
@@ -389,7 +329,7 @@ func deduplicateURLs(rawURLs []string) []string {
 		if u == "" {
 			continue
 		}
-		norm := NormalizeImageURL(u)
+		norm := NormalizePictureURL(u)
 		if _, dup := seen[norm]; dup {
 			continue
 		}

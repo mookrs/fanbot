@@ -17,55 +17,58 @@ const (
 	// MaxStatusRunes is Fanfou's maximum Status length in Unicode characters.
 	MaxStatusRunes = 140
 
-	maxBadRequestRetries = 2
-	defaultMaxRetries    = 3
-	defaultEntryInterval = 5 * time.Minute
-	defaultImageInterval = 10 * time.Second
-	defaultRetryDelay    = 2 * time.Second
-	defaultIdleInterval  = 15 * time.Second
+	maxBadRequestRetries   = 2
+	defaultMaxRetries      = 3
+	defaultEntryInterval   = 5 * time.Minute
+	defaultPictureInterval = 10 * time.Second
+	defaultRetryDelay      = 2 * time.Second
+	defaultIdleInterval    = 15 * time.Second
+	maxBackoffShift        = 6
 )
 
 // PublisherConfig configures pacing and retries for Publisher.
 type PublisherConfig struct {
-	EntryInterval time.Duration
-	ImageInterval time.Duration
-	IdleInterval  time.Duration
-	RetryDelay    time.Duration
-	MaxRetries    int
-	Logger        *slog.Logger
-	Sleep         SleepFunc
+	EntryInterval   time.Duration
+	PictureInterval time.Duration
+	IdleInterval    time.Duration
+	RetryDelay      time.Duration
+	MaxRetries      int
+	Logger          *slog.Logger
+	Sleep           SleepFunc
 }
 
-// Publisher drains pending Entries from Store in FIFO order and posts them via Poster.
+// Publisher drains pending Entries from Store in FIFO order and publishes them via StatusClient.
 type Publisher struct {
-	store         Store
-	fetcher       ImageFetcher
-	poster        Poster
-	entryInterval time.Duration
-	imageInterval time.Duration
-	idleInterval  time.Duration
-	retryDelay    time.Duration
-	maxRetries    int
-	logger        *slog.Logger
-	sleep         SleepFunc
+	store           Store
+	downloader      PictureDownloader
+	client          StatusClient
+	entryInterval   time.Duration
+	pictureInterval time.Duration
+	idleInterval    time.Duration
+	retryDelay      time.Duration
+	maxRetries      int
+	logger          *slog.Logger
+	sleep           SleepFunc
 }
 
 // NewPublisher constructs a Publisher.
-func NewPublisher(store Store, fetcher ImageFetcher, poster Poster, cfg PublisherConfig) *Publisher {
+// Explicitly configured 0s durations for PictureInterval and RetryDelay are preserved;
+// negative values fall back to defaults.
+func NewPublisher(store Store, downloader PictureDownloader, client StatusClient, cfg PublisherConfig) *Publisher {
 	entryInterval := cfg.EntryInterval
 	if entryInterval <= 0 {
 		entryInterval = defaultEntryInterval
 	}
-	imageInterval := cfg.ImageInterval
-	if imageInterval <= 0 {
-		imageInterval = defaultImageInterval
+	pictureInterval := cfg.PictureInterval
+	if pictureInterval < 0 {
+		pictureInterval = defaultPictureInterval
 	}
 	idleInterval := cfg.IdleInterval
 	if idleInterval <= 0 {
 		idleInterval = min(defaultIdleInterval, entryInterval)
 	}
 	retryDelay := cfg.RetryDelay
-	if retryDelay <= 0 {
+	if retryDelay < 0 {
 		retryDelay = defaultRetryDelay
 	}
 	maxRetries := cfg.MaxRetries
@@ -81,21 +84,21 @@ func NewPublisher(store Store, fetcher ImageFetcher, poster Poster, cfg Publishe
 		sleep = defaultSleep
 	}
 	return &Publisher{
-		store:         store,
-		fetcher:       fetcher,
-		poster:        poster,
-		entryInterval: entryInterval,
-		imageInterval: imageInterval,
-		idleInterval:  idleInterval,
-		retryDelay:    retryDelay,
-		maxRetries:    maxRetries,
-		logger:        logger,
-		sleep:         sleep,
+		store:           store,
+		downloader:      downloader,
+		client:          client,
+		entryInterval:   entryInterval,
+		pictureInterval: pictureInterval,
+		idleInterval:    idleInterval,
+		retryDelay:      retryDelay,
+		maxRetries:      maxRetries,
+		logger:          logger,
+		sleep:           sleep,
 	}
 }
 
 // PublishNext dequeues the oldest pending Entry and publishes all of its pending Pictures.
-// Pictures within the same Entry are separated by ImageInterval.
+// Pictures within the same Entry are separated by PictureInterval.
 // Returns (false, nil) when no pending Entry exists.
 func (p *Publisher) PublishNext(ctx context.Context) (bool, error) {
 	entry, err := p.store.NextPendingEntry(ctx)
@@ -111,8 +114,8 @@ func (p *Publisher) PublishNext(ctx context.Context) (bool, error) {
 		if pic.State != PicturePending {
 			continue
 		}
-		if processedInEntry > 0 {
-			if err := p.sleep(ctx, p.imageInterval); err != nil {
+		if processedInEntry > 0 && p.pictureInterval > 0 {
+			if err := p.sleep(ctx, p.pictureInterval); err != nil {
 				return false, err
 			}
 		}
@@ -164,62 +167,38 @@ func (p *Publisher) Run(ctx context.Context) error {
 }
 
 func (p *Publisher) publishPicture(ctx context.Context, entry *QueuedEntry, pic Picture) error {
-	img, terminal, err := p.fetchWithRetry(ctx, entry.ID, pic)
+	downloaded, terminal, err := p.downloadWithRetry(ctx, entry.ID, pic)
 	if err != nil || terminal {
 		return err
 	}
 
 	fallbackURL := ""
-	if img.LinkOnly {
-		fallbackURL = img.FallbackURL
+	if downloaded.LinkOnly {
+		fallbackURL = downloaded.FallbackURL
 	}
 	status := formatStatus(entry.Text, pic.Seq, pic.Total, fallbackURL)
 
-	return p.postWithRetry(ctx, entry.ID, pic, status, img)
+	return p.deliverWithRetry(ctx, entry.ID, pic, status, fallbackURL, downloaded)
 }
 
-func (p *Publisher) fetchWithRetry(ctx context.Context, entryID int64, pic Picture) (FetchedImage, bool, error) {
+func (p *Publisher) downloadWithRetry(ctx context.Context, entryID int64, pic Picture) (DownloadedPicture, bool, error) {
 	for {
-		img, err := p.fetcher.Fetch(ctx, pic.URL)
+		downloaded, err := p.downloader.Download(ctx, pic.URL)
 		if err == nil {
-			return img, false, nil
+			return downloaded, false, nil
 		}
 		if ctx.Err() != nil {
-			return FetchedImage{}, false, ctx.Err()
+			return DownloadedPicture{}, false, ctx.Err()
 		}
 
-		retries, recErr := p.store.RecordPictureRetry(ctx, pic.ID, err.Error())
-		if recErr != nil {
-			return FetchedImage{}, false, recErr
-		}
-		if retries >= p.maxRetries {
-			p.logger.Warn("picture download exhausted retries; marking failed",
-				"entry_id", entryID,
-				"picture_id", pic.ID,
-				"url", pic.URL,
-				"retries", retries,
-				"error", err,
-			)
-			if markErr := p.store.MarkPictureTerminal(ctx, pic.ID, PictureFailed, err.Error()); markErr != nil {
-				return FetchedImage{}, false, markErr
-			}
-			return FetchedImage{}, true, nil
-		}
-
-		p.logger.Warn("picture download failed; retrying",
-			"entry_id", entryID,
-			"picture_id", pic.ID,
-			"url", pic.URL,
-			"attempt", retries,
-			"error", err,
-		)
-		if err := p.sleep(ctx, p.retryDelay); err != nil {
-			return FetchedImage{}, false, err
+		terminal, retryErr := p.handleTransientFailure(ctx, entryID, pic.ID, "download", err)
+		if retryErr != nil || terminal {
+			return DownloadedPicture{}, terminal, retryErr
 		}
 	}
 }
 
-func (p *Publisher) postWithRetry(ctx context.Context, entryID int64, pic Picture, initialStatus string, img FetchedImage) error {
+func (p *Publisher) deliverWithRetry(ctx context.Context, entryID int64, pic Picture, initialStatus, fallbackURL string, downloaded DownloadedPicture) error {
 	status := initialStatus
 	badReqRetries := 0
 
@@ -228,10 +207,10 @@ func (p *Publisher) postWithRetry(ctx context.Context, entryID int64, pic Pictur
 			statusID string
 			err      error
 		)
-		if img.LinkOnly {
-			statusID, err = p.poster.PostText(ctx, status)
+		if downloaded.LinkOnly {
+			statusID, err = p.client.UpdateStatus(ctx, status)
 		} else {
-			statusID, err = p.poster.PostPhoto(ctx, status, img.Filename, img.Data)
+			statusID, err = p.client.UploadPhoto(ctx, status, downloaded.Filename, downloaded.Data)
 		}
 
 		if err == nil {
@@ -243,7 +222,7 @@ func (p *Publisher) postWithRetry(ctx context.Context, entryID int64, pic Pictur
 				"picture_id", pic.ID,
 				"seq", pic.Seq,
 				"total", pic.Total,
-				"link_only", img.LinkOnly,
+				"link_only", downloaded.LinkOnly,
 				"status_id", statusID,
 			)
 			return nil
@@ -254,20 +233,31 @@ func (p *Publisher) postWithRetry(ctx context.Context, entryID int64, pic Pictur
 		}
 
 		if _, isAuth := errors.AsType[*fanfou.AuthError](err); isAuth {
-			return fmt.Errorf("post entry %d picture %d: %w", entryID, pic.ID, err)
+			return fmt.Errorf("publish entry %d picture %d: %w", entryID, pic.ID, err)
 		}
 
-		if _, isBadReq := errors.AsType[*fanfou.BadRequestError](err); isBadReq && badReqRetries < maxBadRequestRetries {
+		if _, isBadReq := errors.AsType[*fanfou.BadRequestError](err); isBadReq {
+			if badReqRetries >= maxBadRequestRetries {
+				p.logger.Warn("fanfou returned 400 after max retries; marking picture failed",
+					"entry_id", entryID,
+					"picture_id", pic.ID,
+					"retries", badReqRetries,
+					"error", err,
+				)
+				return p.store.MarkPictureTerminal(ctx, pic.ID, PictureFailed, err.Error())
+			}
 			badReqRetries++
-			status = appendDotWithinLimit(status)
+			status = appendDotPreservingURL(status, fallbackURL)
 			p.logger.Warn("fanfou returned 400; appending dot and retrying",
 				"entry_id", entryID,
 				"picture_id", pic.ID,
 				"retry", badReqRetries,
 				"error", err,
 			)
-			if err := p.sleep(ctx, p.retryDelay); err != nil {
-				return err
+			if p.retryDelay > 0 {
+				if err := p.sleep(ctx, p.retryDelay); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -281,30 +271,47 @@ func (p *Publisher) postWithRetry(ctx context.Context, entryID int64, pic Pictur
 			return p.store.MarkPictureTerminal(ctx, pic.ID, PictureUncertain, err.Error())
 		}
 
-		retries, recErr := p.store.RecordPictureRetry(ctx, pic.ID, err.Error())
-		if recErr != nil {
-			return recErr
-		}
-		if retries >= p.maxRetries {
-			p.logger.Warn("picture publish exhausted retries; marking failed",
-				"entry_id", entryID,
-				"picture_id", pic.ID,
-				"retries", retries,
-				"error", err,
-			)
-			return p.store.MarkPictureTerminal(ctx, pic.ID, PictureFailed, err.Error())
-		}
-
-		p.logger.Warn("picture publish failed; retrying",
-			"entry_id", entryID,
-			"picture_id", pic.ID,
-			"attempt", retries,
-			"error", err,
-		)
-		if err := p.sleep(ctx, p.retryDelay); err != nil {
-			return err
+		terminal, retryErr := p.handleTransientFailure(ctx, entryID, pic.ID, "publish", err)
+		if retryErr != nil || terminal {
+			return retryErr
 		}
 	}
+}
+
+func (p *Publisher) handleTransientFailure(ctx context.Context, entryID, picID int64, stage string, cause error) (bool, error) {
+	retries, recErr := p.store.RecordPictureRetry(ctx, picID, cause.Error())
+	if recErr != nil {
+		return false, recErr
+	}
+	if retries > p.maxRetries {
+		p.logger.Warn("picture exhausted retries; marking failed",
+			"stage", stage,
+			"entry_id", entryID,
+			"picture_id", picID,
+			"retries", p.maxRetries,
+			"error", cause,
+		)
+		if markErr := p.store.MarkPictureTerminal(ctx, picID, PictureFailed, cause.Error()); markErr != nil {
+			return false, markErr
+		}
+		return true, nil
+	}
+
+	backoff := p.retryDelay << min(retries-1, maxBackoffShift)
+	p.logger.Warn("picture operation failed; retrying with backoff",
+		"stage", stage,
+		"entry_id", entryID,
+		"picture_id", picID,
+		"retry", retries,
+		"backoff", backoff,
+		"error", cause,
+	)
+	if backoff > 0 {
+		if err := p.sleep(ctx, backoff); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 func formatStatus(entryText string, seq, total int, fallbackURL string) string {
@@ -357,11 +364,31 @@ func formatStatus(entryText string, seq, total int, fallbackURL string) string {
 	return prefix + truncateRunes(body, avail-1) + "…" + suffix
 }
 
-func appendDotWithinLimit(status string) string {
-	if utf8.RuneCountInString(status) < MaxStatusRunes {
-		return status + "."
+// appendDotPreservingURL appends "." to disambiguate a duplicate Status on HTTP 400
+// while keeping the length within MaxStatusRunes and never mutating fallbackURL.
+func appendDotPreservingURL(status, fallbackURL string) string {
+	if fallbackURL == "" {
+		if utf8.RuneCountInString(status) < MaxStatusRunes {
+			return status + "."
+		}
+		return truncateRunes(status, MaxStatusRunes-1) + "."
 	}
-	return truncateRunes(status, MaxStatusRunes-1) + "."
+
+	suffix := " " + fallbackURL
+	if status == fallbackURL {
+		return "." + suffix
+	}
+	if head, ok := strings.CutSuffix(status, suffix); ok {
+		maxHead := MaxStatusRunes - utf8.RuneCountInString(suffix)
+		if maxHead <= 1 {
+			return "." + suffix
+		}
+		if utf8.RuneCountInString(head) < maxHead {
+			return head + "." + suffix
+		}
+		return truncateRunes(head, maxHead-1) + "." + suffix
+	}
+	return status
 }
 
 func truncateRunes(s string, maxRunes int) string {

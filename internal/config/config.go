@@ -37,7 +37,7 @@ type JandanPicConfig struct {
 	CrawlPages    int           `yaml:"crawl_pages"`
 	PageDelay     time.Duration `yaml:"page_delay"`
 	EntryInterval time.Duration `yaml:"entry_interval"`
-	ImageInterval time.Duration `yaml:"image_interval"`
+	PictureInterval time.Duration `yaml:"picture_interval"`
 	IdleInterval  time.Duration `yaml:"idle_interval"`
 	RetryDelay    time.Duration `yaml:"retry_delay"`
 	MaxRetries    int           `yaml:"max_retries"`
@@ -54,7 +54,7 @@ func defaultConfig() Config {
 			CrawlPages:    5,
 			PageDelay:     3 * time.Second,
 			EntryInterval: 5 * time.Minute,
-			ImageInterval: 10 * time.Second,
+			PictureInterval: 10 * time.Second,
 			IdleInterval:  15 * time.Second,
 			RetryDelay:    2 * time.Second,
 			MaxRetries:    3,
@@ -134,8 +134,8 @@ func (c Config) Validate(dryRun bool) error {
 	if jp.EntryInterval <= 0 {
 		return errors.New("jandan_pic.entry_interval must be positive")
 	}
-	if jp.ImageInterval < 0 {
-		return errors.New("jandan_pic.image_interval must be non-negative")
+	if jp.PictureInterval < 0 {
+		return errors.New("jandan_pic.picture_interval must be non-negative")
 	}
 	if jp.IdleInterval <= 0 {
 		return errors.New("jandan_pic.idle_interval must be positive")

@@ -86,7 +86,11 @@ func runJandanPic(args []string, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	store, err := jandanpic.OpenSQLiteStore(ctx, cfg.JandanPic.DBPath)
+	dbPath := cfg.JandanPic.DBPath
+	if *dryRun {
+		dbPath = ":memory:"
+	}
+	store, err := jandanpic.OpenSQLiteStore(ctx, dbPath)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -102,13 +106,13 @@ func runJandanPic(args []string, stderr io.Writer) error {
 		jandan.WithHTTPClient(&http.Client{Timeout: 20 * time.Second}),
 	)
 	scorer := jandanpic.NewThresholdScorer(cfg.JandanPic.MinOO, cfg.JandanPic.XXWeight)
-	fetcher := jandanpic.NewHTTPImageFetcher(&http.Client{Timeout: 30 * time.Second})
+	downloader := jandanpic.NewHTTPPictureDownloader(&http.Client{Timeout: 30 * time.Second}, cfg.JandanPic.UserAgent)
 
-	var poster jandanpic.Poster
+	var statusClient jandanpic.StatusClient
 	if *dryRun {
-		poster = jandanpic.NewDryRunPoster(logger)
+		statusClient = jandanpic.NewDryRunClient(logger)
 	} else {
-		poster = jandanpic.NewFanfouPoster(newFanfouClient(cfg.Fanfou), cfg.Fanfou.Source)
+		statusClient = jandanpic.NewFanfouClient(newFanfouClient(cfg.Fanfou), cfg.Fanfou.Source)
 	}
 
 	crawler := jandanpic.NewCrawler(scraper, scorer, store, jandanpic.CrawlerConfig{
@@ -117,23 +121,23 @@ func runJandanPic(args []string, stderr io.Writer) error {
 		PageDelay: cfg.JandanPic.PageDelay,
 		Logger:    logger.With("component", "crawler"),
 	})
-	publisher := jandanpic.NewPublisher(store, fetcher, poster, jandanpic.PublisherConfig{
-		EntryInterval: cfg.JandanPic.EntryInterval,
-		ImageInterval: cfg.JandanPic.ImageInterval,
-		IdleInterval:  cfg.JandanPic.IdleInterval,
-		RetryDelay:    cfg.JandanPic.RetryDelay,
-		MaxRetries:    cfg.JandanPic.MaxRetries,
-		Logger:        logger.With("component", "publisher"),
+	publisher := jandanpic.NewPublisher(store, downloader, statusClient, jandanpic.PublisherConfig{
+		EntryInterval:   cfg.JandanPic.EntryInterval,
+		PictureInterval: cfg.JandanPic.PictureInterval,
+		IdleInterval:    cfg.JandanPic.IdleInterval,
+		RetryDelay:      cfg.JandanPic.RetryDelay,
+		MaxRetries:      cfg.JandanPic.MaxRetries,
+		Logger:          logger.With("component", "publisher"),
 	})
 
 	logger.Info("starting jandan-pic daemon",
 		"dry_run", *dryRun,
-		"db_path", cfg.JandanPic.DBPath,
+		"db_path", dbPath,
 		"crawl_interval", cfg.JandanPic.CrawlInterval,
 		"crawl_pages", cfg.JandanPic.CrawlPages,
 		"page_delay", cfg.JandanPic.PageDelay,
 		"entry_interval", cfg.JandanPic.EntryInterval,
-		"image_interval", cfg.JandanPic.ImageInterval,
+		"picture_interval", cfg.JandanPic.PictureInterval,
 	)
 
 	var wg sync.WaitGroup

@@ -19,7 +19,7 @@ type fakeSource struct {
 	fetched []int
 }
 
-func (f *fakeSource) FetchPage(_ context.Context, page int) (jandan.Page, error) {
+func (f *fakeSource) LoadPage(_ context.Context, page int) (jandan.Page, error) {
 	f.fetched = append(f.fetched, page)
 	if err := f.errOn[page]; err != nil {
 		return jandan.Page{}, err
@@ -41,24 +41,24 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 					CurrentPage: 100,
 					TotalPages:  100,
 					Entries: []jandan.Entry{
-						{ID: 5003, OO: 10, XX: 0, ImageURLs: []string{"https://img.wangmoyu.com/mw600/5003.jpg"}}, // below threshold on pass 1
-						{ID: 5002, OO: 20, XX: 1, ImageURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}},
+						{ID: 5003, OO: 10, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5003.jpg"}}, // below threshold on pass 1
+						{ID: 5002, OO: 20, XX: 1, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}},
 					},
 				},
 				99: {
 					CurrentPage: 99,
 					TotalPages:  100,
 					Entries: []jandan.Entry{
-						{ID: 5002, OO: 20, XX: 1, ImageURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}}, // page-shift overlap
-						{ID: 5001, OO: 30, XX: 2, ImageURLs: []string{"https://img.wangmoyu.com/mw600/5001.jpg"}},
+						{ID: 5002, OO: 20, XX: 1, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}}, // page-shift overlap
+						{ID: 5001, OO: 30, XX: 2, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5001.jpg"}},
 					},
 				},
 				98: {
 					CurrentPage: 98,
 					TotalPages:  100,
 					Entries: []jandan.Entry{
-						{ID: 5000, OO: 15, XX: 6, ImageURLs: []string{"https://img.wangmoyu.com/mw600/5000.jpg"}}, // xx*3 > oo
-						{ID: 4999, OO: 18, XX: 0, ImageURLs: []string{"https://img.wangmoyu.com/mw600/4999.jpg"}},
+						{ID: 5000, OO: 15, XX: 6, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5000.jpg"}}, // xx*3 > oo
+						{ID: 4999, OO: 18, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/4999.jpg"}},
 					},
 				},
 			},
@@ -120,7 +120,7 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 				0: {
 					CurrentPage: 10,
 					Entries: []jandan.Entry{
-						{ID: 6001, OO: 25, XX: 0, ImageURLs: []string{"https://img.wangmoyu.com/mw600/6001.jpg"}},
+						{ID: 6001, OO: 25, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/6001.jpg"}},
 					},
 				},
 			},

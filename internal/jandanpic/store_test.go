@@ -29,16 +29,16 @@ func TestSQLiteStore_FIFOAndDualDedup(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
 
-	postedAt := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
+	createdAt := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
 
 	added, err := store.Enqueue(ctx, jandan.Entry{
-		ID:        100,
-		Author:    "alice",
-		Text:      "first",
-		OO:        20,
-		XX:        1,
-		PostedAt:  postedAt,
-		ImageURLs: []string{"https://img.wangmoyu.com/mw600/pic1.jpg"},
+		ID:          100,
+		Author:      "alice",
+		Text:        "first",
+		OO:          20,
+		XX:          1,
+		CreatedAt:   createdAt,
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/pic1.jpg"},
 	})
 	require.NoError(t, err)
 	assert.True(t, added)
@@ -50,7 +50,7 @@ func TestSQLiteStore_FIFOAndDualDedup(t *testing.T) {
 		Text:      "first-again",
 		OO:        30,
 		XX:        1,
-		ImageURLs: []string{"https://img.wangmoyu.com/mw600/other.jpg"},
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/other.jpg"},
 	})
 	require.NoError(t, err)
 	assert.False(t, added)
@@ -62,7 +62,7 @@ func TestSQLiteStore_FIFOAndDualDedup(t *testing.T) {
 		Text:      "repost",
 		OO:        25,
 		XX:        0,
-		ImageURLs: []string{"http://img.wangmoyu.com/large/pic1.jpg"},
+		PictureURLs: []string{"http://img.wangmoyu.com/large/pic1.jpg"},
 	})
 	require.NoError(t, err)
 	assert.False(t, added)
@@ -74,7 +74,7 @@ func TestSQLiteStore_FIFOAndDualDedup(t *testing.T) {
 		Text:   "mixed",
 		OO:     40,
 		XX:     2,
-		ImageURLs: []string{
+		PictureURLs: []string{
 			"https://img.wangmoyu.com/large/pic1.jpg",
 			"https://img.wangmoyu.com/mw600/pic2.gif",
 			"https://img.wangmoyu.com/mw600/pic3.png",
@@ -90,7 +90,7 @@ func TestSQLiteStore_FIFOAndDualDedup(t *testing.T) {
 		Text:      "oo rose later",
 		OO:        18,
 		XX:        0,
-		ImageURLs: []string{"https://img.wangmoyu.com/mw600/pic4.jpg"},
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/pic4.jpg"},
 	})
 	require.NoError(t, err)
 	assert.True(t, added)
@@ -177,7 +177,7 @@ func TestSQLiteStore_PersistsAcrossReopen(t *testing.T) {
 		Text:      "survive restart",
 		OO:        50,
 		XX:        0,
-		ImageURLs: []string{"https://img.wangmoyu.com/mw600/persist.jpg"},
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/persist.jpg"},
 	})
 	require.NoError(t, err)
 	require.True(t, added)

@@ -50,7 +50,7 @@ jandan_pic:
 		assert.Equal(t, 30*time.Minute, cfg.JandanPic.CrawlInterval)
 		assert.Equal(t, 3*time.Second, cfg.JandanPic.PageDelay)
 		assert.Equal(t, 8*time.Minute, cfg.JandanPic.EntryInterval)
-		assert.Equal(t, 10*time.Second, cfg.JandanPic.ImageInterval)
+		assert.Equal(t, 10*time.Second, cfg.JandanPic.PictureInterval)
 		assert.Equal(t, 15, cfg.JandanPic.MinOO)
 		assert.Equal(t, 3, cfg.JandanPic.XXWeight)
 		assert.Equal(t, 3, cfg.JandanPic.MaxRetries)
