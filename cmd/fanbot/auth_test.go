@@ -60,7 +60,7 @@ fanfou:
 	err := runAuth([]string{"-config", cfgPath, "-write"}, stdin, &stdout, &stderr, hc)
 	require.NoError(t, err)
 
-	assert.Equal(t, "http", gotReqScheme)
+	assert.Equal(t, "https", gotReqScheme)
 	assert.Equal(t, "987654", gotVerifier)
 	out := stdout.String()
 	assert.Contains(t, out, "https://fanfou.com/oauth/authorize?")

@@ -170,13 +170,8 @@ func fanfouClientOptions(cfg config.FanfouConfig, hc *http.Client) []fanfou.Clie
 	if cfg.APIBaseURL != "" {
 		opts = append(opts, fanfou.WithBaseURL(cfg.APIBaseURL))
 	}
-	sigBase := cfg.SignatureBaseURL
-	if sigBase == "" && (cfg.APIBaseURL == "" || strings.TrimRight(cfg.APIBaseURL, "/") == "https://api.fanfou.com") {
-		// Fanfou terminates TLS at nginx and verifies OAuth signatures against http://api.fanfou.com.
-		sigBase = "http://api.fanfou.com"
-	}
-	if sigBase != "" {
-		opts = append(opts, fanfou.WithSignatureBaseURL(sigBase))
+	if cfg.SignatureBaseURL != "" {
+		opts = append(opts, fanfou.WithSignatureBaseURL(cfg.SignatureBaseURL))
 	}
 	return opts
 }

@@ -3,7 +3,7 @@ module github.com/mookrs/fanbot
 go 1.26.1
 
 require (
-	github.com/mookrs/fango v0.0.0-20261206130728-665f4078782f
+	github.com/mookrs/fango v0.1.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/net v0.65.0
 	gopkg.in/yaml.v3 v3.0.1
