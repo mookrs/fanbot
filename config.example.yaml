@@ -1,0 +1,41 @@
+# fanbot v2 configuration example
+# Copy to config.yaml and fill in your Fanfou credentials.
+# Credentials can also be overridden with FANBOT_* environment variables:
+#   FANBOT_CONSUMER_KEY, FANBOT_CONSUMER_SECRET,
+#   FANBOT_ACCESS_TOKEN, FANBOT_ACCESS_SECRET,
+#   FANBOT_API_BASE_URL, FANBOT_SIGNATURE_BASE_URL,
+#   FANBOT_DB_PATH
+
+fanfou:
+  consumer_key: ""
+  consumer_secret: ""
+  access_token: ""
+  access_secret: ""
+  # Optional reverse proxy settings (see fango README)
+  api_base_url: ""
+  signature_base_url: ""
+  # Optional application source name shown on Status
+  source: ""
+
+jandan_pic:
+  db_path: "data/jandan_pic.db"
+  base_url: "https://jandan.net"
+  user_agent: ""
+
+  # Crawler pacing
+  crawl_interval: "30m"
+  crawl_pages: 5
+  page_delay: "3s"
+
+  # Publisher pacing
+  entry_interval: "5m"
+  image_interval: "10s"
+  idle_interval: "15s"
+
+  # Transient failure retries
+  retry_delay: "2s"
+  max_retries: 3
+
+  # Scoring thresholds (accept when oo >= min_oo and xx * xx_weight <= oo)
+  min_oo: 15
+  xx_weight: 3
