@@ -1,5 +1,7 @@
 # 按条目节流、条目内短间隔连发且按 FIFO 出队
 
+> **Superseded by** [0010-scheduled-batch-publishing-and-top-n-selection.md](0010-scheduled-batch-publishing-and-top-n-selection.md)
+
 发图节奏分为两层，均通过配置控制：
 
 - **条目间隔（默认 5 分钟）**：两个无聊图条目之间的最小发送间隔，控制整体时间线发图速率。

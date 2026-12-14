@@ -27,15 +27,30 @@ jandan_pic:
   crawl_pages: 5
   page_delay: "3s"
 
-  # Publisher pacing
-  entry_interval: "5m"
+  # Scheduled Batch publishing (8 daytime slots every 2h + 2 nighttime slots every 3h)
+  timezone: "Asia/Shanghai"
+  publish_times:
+    - "02:00"
+    - "05:00"
+    - "09:00"
+    - "11:00"
+    - "13:00"
+    - "15:00"
+    - "17:00"
+    - "19:00"
+    - "21:00"
+    - "23:00"
+  batch_size: 5
+  candidate_ttl: "24h"
+
+  # Intra-batch pacing (between Entries in the same Batch, and Pictures in the same Entry)
+  entry_interval: "20s"
   picture_interval: "10s"
-  idle_interval: "15s"
 
   # Transient failure retries
   retry_delay: "2s"
   max_retries: 3
 
-  # Scoring thresholds (accept when oo >= min_oo and xx * xx_weight <= oo)
+  # Scoring thresholds (accept when oo >= min_oo and xx * xx_weight <= oo; rank by oo - xx * xx_weight)
   min_oo: 15
   xx_weight: 3

@@ -20,6 +20,7 @@ type EntryState string
 const (
 	EntryPending EntryState = "pending"
 	EntryDone    EntryState = "done"
+	EntryExpired EntryState = "expired"
 )
 
 // PictureState describes the lifecycle state of a single Picture within an Entry.
@@ -30,6 +31,7 @@ const (
 	PictureSent      PictureState = "sent"
 	PictureUncertain PictureState = "uncertain"
 	PictureFailed    PictureState = "failed"
+	PictureExpired   PictureState = "expired"
 )
 
 // Picture represents one publishable image belonging to a QueuedEntry.
@@ -46,13 +48,14 @@ type Picture struct {
 	LastError     string
 }
 
-// QueuedEntry is an Entry stored in the persistent queue along with its Pictures.
+// QueuedEntry is an Entry stored in the persistent candidate pool along with its Pictures.
 type QueuedEntry struct {
 	ID         int64
 	Author     string
 	Text       string
 	OO         int
 	XX         int
+	Score      int
 	CreatedAt  time.Time
 	EnqueuedAt time.Time
 	State      EntryState
@@ -61,8 +64,10 @@ type QueuedEntry struct {
 
 // Store persists queued Entries and per-Picture publishing state.
 type Store interface {
-	Enqueue(ctx context.Context, entry jandan.Entry) (bool, error)
-	NextPendingEntry(ctx context.Context) (*QueuedEntry, error)
+	Enqueue(ctx context.Context, entry jandan.Entry, score int) (bool, error)
+	NextPartialEntry(ctx context.Context) (*QueuedEntry, error)
+	SelectBatchEntries(ctx context.Context, limit int) ([]*QueuedEntry, error)
+	ExpirePendingEntries(ctx context.Context, cutoff time.Time) (int64, error)
 	MarkPictureSent(ctx context.Context, pictureID int64, statusID string) error
 	MarkPictureTerminal(ctx context.Context, pictureID int64, state PictureState, lastErr string) error
 	RecordPictureRetry(ctx context.Context, pictureID int64, lastErr string) (int, error)
@@ -83,6 +88,7 @@ CREATE TABLE IF NOT EXISTS entries (
 	text        TEXT NOT NULL DEFAULT '',
 	oo          INTEGER NOT NULL DEFAULT 0,
 	xx          INTEGER NOT NULL DEFAULT 0,
+	score       INTEGER NOT NULL DEFAULT 0,
 	posted_at   TEXT NOT NULL DEFAULT '',
 	enqueued_at TEXT NOT NULL,
 	state       TEXT NOT NULL DEFAULT 'pending'
@@ -145,7 +151,60 @@ func OpenSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
 	}
 
+	if err := ensureScoreColumn(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_entries_state_score ON entries(state, score DESC, entry_id ASC)`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("create score index: %w", err)
+	}
+
 	return &SQLiteStore{db: db}, nil
+}
+
+func ensureScoreColumn(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(entries)`)
+	if err != nil {
+		return fmt.Errorf("inspect entries schema: %w", err)
+	}
+	hasScore := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan entries schema: %w", err)
+		}
+		if name == "score" {
+			hasScore = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate entries schema: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close entries schema rows: %w", err)
+	}
+	if hasScore {
+		return nil
+	}
+
+	if _, err := db.ExecContext(ctx, `ALTER TABLE entries ADD COLUMN score INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add score column to entries: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE entries SET score = oo - xx * 3 WHERE state = ?`, string(EntryPending)); err != nil {
+		return fmt.Errorf("backfill score column: %w", err)
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite connection.
@@ -157,9 +216,9 @@ func (s *SQLiteStore) Close() error {
 }
 
 // Enqueue inserts a scored Entry and its unseen Pictures atomically.
-// It deduplicates by both Entry ID and normalized Picture URL.
-// Returns (true, nil) if the Entry was queued, or (false, nil) if skipped as duplicate.
-func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, error) {
+// If the Entry already exists and is still pending, its OO, XX, and score are refreshed.
+// Returns (true, nil) if a new Entry was queued, or (false, nil) if already seen or duplicate.
+func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry, score int) (bool, error) {
 	if entry.ID <= 0 || len(entry.PictureURLs) == 0 {
 		return false, nil
 	}
@@ -170,9 +229,20 @@ func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var exists int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM entries WHERE entry_id = ?`, entry.ID).Scan(&exists)
+	var existingState string
+	err = tx.QueryRowContext(ctx, `SELECT state FROM entries WHERE entry_id = ?`, entry.ID).Scan(&existingState)
 	if err == nil {
+		if EntryState(existingState) == EntryPending {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE entries SET oo = ?, xx = ?, score = ? WHERE entry_id = ? AND state = ?`,
+				entry.OO, entry.XX, score, entry.ID, string(EntryPending),
+			); err != nil {
+				return false, fmt.Errorf("refresh pending entry %d score: %w", entry.ID, err)
+			}
+			if err := tx.Commit(); err != nil {
+				return false, fmt.Errorf("commit refresh tx: %w", err)
+			}
+		}
 		return false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -217,9 +287,9 @@ func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, er
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO entries (entry_id, author, text, oo, xx, posted_at, enqueued_at, state)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.ID, entry.Author, entry.Text, entry.OO, entry.XX, createdAt, now, string(EntryPending),
+		`INSERT INTO entries (entry_id, author, text, oo, xx, score, posted_at, enqueued_at, state)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.ID, entry.Author, entry.Text, entry.OO, entry.XX, score, createdAt, now, string(EntryPending),
 	); err != nil {
 		return false, fmt.Errorf("insert entry %d: %w", entry.ID, err)
 	}
@@ -241,9 +311,9 @@ func (s *SQLiteStore) Enqueue(ctx context.Context, entry jandan.Entry) (bool, er
 	return true, nil
 }
 
-// NextPendingEntry returns the oldest pending Entry in FIFO order along with all of its Pictures.
-// Returns (nil, nil) when no pending entries exist.
-func (s *SQLiteStore) NextPendingEntry(ctx context.Context) (*QueuedEntry, error) {
+// NextPartialEntry returns the oldest pending Entry that already has at least one non-pending Picture
+// (indicating a multi-picture Entry interrupted mid-publish). Returns (nil, nil) if none exists.
+func (s *SQLiteStore) NextPartialEntry(ctx context.Context) (*QueuedEntry, error) {
 	var (
 		e           QueuedEntry
 		postedStr   string
@@ -251,20 +321,154 @@ func (s *SQLiteStore) NextPendingEntry(ctx context.Context) (*QueuedEntry, error
 		stateStr    string
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT entry_id, author, text, oo, xx, posted_at, enqueued_at, state
-		 FROM entries
-		 WHERE state = ?
-		 ORDER BY queue_seq ASC
+		`SELECT e.entry_id, e.author, e.text, e.oo, e.xx, e.score, e.posted_at, e.enqueued_at, e.state
+		 FROM entries e
+		 WHERE e.state = ?
+		   AND EXISTS (
+		     SELECT 1 FROM pictures p
+		     WHERE p.entry_id = e.entry_id AND p.state != ?
+		   )
+		 ORDER BY e.queue_seq ASC
 		 LIMIT 1`,
-		string(EntryPending),
-	).Scan(&e.ID, &e.Author, &e.Text, &e.OO, &e.XX, &postedStr, &enqueuedStr, &stateStr)
+		string(EntryPending), string(PicturePending),
+	).Scan(&e.ID, &e.Author, &e.Text, &e.OO, &e.XX, &e.Score, &postedStr, &enqueuedStr, &stateStr)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("query next pending entry: %w", err)
+		return nil, fmt.Errorf("query next partial entry: %w", err)
 	}
 
+	populateEntryMetadata(&e, postedStr, enqueuedStr, stateStr)
+	pics, err := s.loadEntryPictures(ctx, e.ID)
+	if err != nil {
+		return nil, err
+	}
+	e.Pictures = pics
+	return &e, nil
+}
+
+// SelectBatchEntries returns up to limit pending Entries ranked by Score DESC, EntryID ASC.
+func (s *SQLiteStore) SelectBatchEntries(ctx context.Context, limit int) ([]*QueuedEntry, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT entry_id, author, text, oo, xx, score, posted_at, enqueued_at, state
+		 FROM entries
+		 WHERE state = ?
+		 ORDER BY score DESC, entry_id ASC
+		 LIMIT ?`,
+		string(EntryPending), limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query batch entries: %w", err)
+	}
+
+	entries := make([]*QueuedEntry, 0, limit)
+	for rows.Next() {
+		var (
+			e           QueuedEntry
+			postedStr   string
+			enqueuedStr string
+			stateStr    string
+		)
+		if err := rows.Scan(&e.ID, &e.Author, &e.Text, &e.OO, &e.XX, &e.Score, &postedStr, &enqueuedStr, &stateStr); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan batch entry: %w", err)
+		}
+		populateEntryMetadata(&e, postedStr, enqueuedStr, stateStr)
+		entries = append(entries, &e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate batch entries: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close batch entries rows: %w", err)
+	}
+
+	for _, e := range entries {
+		pics, err := s.loadEntryPictures(ctx, e.ID)
+		if err != nil {
+			return nil, err
+		}
+		e.Pictures = pics
+	}
+	return entries, nil
+}
+
+// ExpirePendingEntries marks untouched pending Entries older than cutoff (by posted_at when set,
+// otherwise enqueued_at) as expired, along with their pending Pictures.
+// Partially-sent Entries are never expired.
+func (s *SQLiteStore) ExpirePendingEntries(ctx context.Context, cutoff time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin expire tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cutoffStr := cutoff.UTC().Format(time.RFC3339Nano)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT entry_id
+		 FROM entries
+		 WHERE state = ?
+		   AND NOT EXISTS (
+		     SELECT 1 FROM pictures p
+		     WHERE p.entry_id = entries.entry_id AND p.state != ?
+		   )
+		   AND julianday(CASE WHEN posted_at != '' THEN posted_at ELSE enqueued_at END) < julianday(?)`,
+		string(EntryPending), string(PicturePending), cutoffStr,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("query stale pending entries: %w", err)
+	}
+
+	var expiredIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("scan stale entry id: %w", err)
+		}
+		expiredIDs = append(expiredIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("iterate stale entry ids: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close stale entry rows: %w", err)
+	}
+
+	if len(expiredIDs) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, id := range expiredIDs {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE entries SET state = ? WHERE entry_id = ?`,
+			string(EntryExpired), id,
+		); err != nil {
+			return 0, fmt.Errorf("expire entry %d: %w", id, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE pictures SET state = ?, updated_at = ? WHERE entry_id = ? AND state = ?`,
+			string(PictureExpired), now, id, string(PicturePending),
+		); err != nil {
+			return 0, fmt.Errorf("expire pictures for entry %d: %w", id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit expire tx: %w", err)
+	}
+	return int64(len(expiredIDs)), nil
+}
+
+func populateEntryMetadata(e *QueuedEntry, postedStr, enqueuedStr, stateStr string) {
 	e.State = EntryState(stateStr)
 	if postedStr != "" {
 		if t, parseErr := time.Parse(time.RFC3339, postedStr); parseErr == nil {
@@ -274,19 +478,22 @@ func (s *SQLiteStore) NextPendingEntry(ctx context.Context) (*QueuedEntry, error
 	if t, parseErr := time.Parse(time.RFC3339Nano, enqueuedStr); parseErr == nil {
 		e.EnqueuedAt = t
 	}
+}
 
+func (s *SQLiteStore) loadEntryPictures(ctx context.Context, entryID int64) ([]Picture, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, entry_id, seq, total, url, normalized_url, state, status_id, retries, last_error
 		 FROM pictures
 		 WHERE entry_id = ?
 		 ORDER BY seq ASC`,
-		e.ID,
+		entryID,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("query pictures for entry %d: %w", e.ID, err)
+		return nil, fmt.Errorf("query pictures for entry %d: %w", entryID, err)
 	}
 	defer func() { _ = rows.Close() }()
 
+	var pics []Picture
 	for rows.Next() {
 		var p Picture
 		var pState string
@@ -295,16 +502,15 @@ func (s *SQLiteStore) NextPendingEntry(ctx context.Context) (*QueuedEntry, error
 			&p.URL, &p.NormalizedURL, &pState,
 			&p.StatusID, &p.Retries, &p.LastError,
 		); err != nil {
-			return nil, fmt.Errorf("scan picture for entry %d: %w", e.ID, err)
+			return nil, fmt.Errorf("scan picture for entry %d: %w", entryID, err)
 		}
 		p.State = PictureState(pState)
-		e.Pictures = append(e.Pictures, p)
+		pics = append(pics, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate pictures for entry %d: %w", e.ID, err)
+		return nil, fmt.Errorf("iterate pictures for entry %d: %w", entryID, err)
 	}
-
-	return &e, nil
+	return pics, nil
 }
 
 // MarkPictureSent marks a Picture as successfully posted with its Fanfou status ID.
@@ -367,7 +573,7 @@ func (s *SQLiteStore) RecordPictureRetry(ctx context.Context, pictureID int64, l
 		return 0, fmt.Errorf("read retries for picture %d: %w", pictureID, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit retry tx for picture %d: %w", pictureID, err)
+		return 0, fmt.Errorf("commit retry tx: %w", err)
 	}
 	return retries, nil
 }

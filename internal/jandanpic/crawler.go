@@ -131,7 +131,7 @@ func (c *Crawler) CrawlOnce(ctx context.Context) (CrawlStats, error) {
 			continue
 		}
 		stats.EntriesAccepted++
-		added, err := c.store.Enqueue(ctx, e)
+		added, err := c.store.Enqueue(ctx, e, c.scorer.Score(e))
 		if err != nil {
 			return stats, fmt.Errorf("enqueue entry %d: %w", e.ID, err)
 		}

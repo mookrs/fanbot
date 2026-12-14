@@ -54,7 +54,161 @@ func (c *fakeStatusClient) UpdateStatus(_ context.Context, status string) (strin
 	return "st-text", nil
 }
 
-func TestPublisher_PublishNext_MultiPictureAndLinkFallback(t *testing.T) {
+func TestPublisher_PublishBatch_SelectsTopNExpiresStaleAndSendsScoreAscending(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := openTestStore(t)
+
+	now := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+
+	seed := []struct {
+		id    int64
+		text  string
+		score int
+		age   time.Duration
+		url   string
+	}{
+		{id: 1, text: "stale-mega-hit", score: 500, age: 26 * time.Hour, url: "https://img.wangmoyu.com/mw600/stale.jpg"},
+		{id: 2, text: "low", score: 20, age: 2 * time.Hour, url: "https://img.wangmoyu.com/mw600/low.jpg"},
+		{id: 3, text: "mid", score: 60, age: 3 * time.Hour, url: "https://img.wangmoyu.com/mw600/mid.jpg"},
+		{id: 4, text: "top", score: 200, age: 1 * time.Hour, url: "https://img.wangmoyu.com/mw600/top.jpg"},
+		{id: 5, text: "high", score: 120, age: 4 * time.Hour, url: "https://img.wangmoyu.com/mw600/high.jpg"},
+	}
+	for _, s := range seed {
+		added, err := store.Enqueue(ctx, jandan.Entry{
+			ID:          s.id,
+			Text:        s.text,
+			OO:          s.score,
+			CreatedAt:   now.Add(-s.age),
+			PictureURLs: []string{s.url},
+		}, s.score)
+		require.NoError(t, err)
+		require.True(t, added)
+	}
+
+	dl := fakePictureDownloader{fn: func(context.Context, string) (jandanpic.DownloadedPicture, error) {
+		return jandanpic.DownloadedPicture{Data: []byte("img"), Filename: "p.jpg"}, nil
+	}}
+	client := &fakeStatusClient{}
+	var sleeps []time.Duration
+
+	pub := jandanpic.NewPublisher(store, dl, client, jandanpic.PublisherConfig{
+		BatchSize:       3,
+		CandidateTTL:    24 * time.Hour,
+		EntryInterval:   20 * time.Second,
+		PictureInterval: 10 * time.Second,
+		Now:             func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	})
+
+	stats, err := pub.PublishBatch(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), stats.ExpiredEntries)
+	assert.Equal(t, 3, stats.SelectedEntries)
+	assert.Equal(t, 3, stats.PublishedEntries)
+
+	// Top 3 fresh are mid(60), high(120), top(200); published lowest->highest so top sits on top of timeline.
+	require.Len(t, client.calls, 3)
+	assert.Equal(t, "mid", client.calls[0].status)
+	assert.Equal(t, "high", client.calls[1].status)
+	assert.Equal(t, "top", client.calls[2].status)
+	assert.Equal(t, []time.Duration{20 * time.Second, 20 * time.Second}, sleeps)
+
+	// Only "low" remains pending (stale was expired, top 3 are done).
+	remaining, err := store.SelectBatchEntries(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, remaining, 1)
+	assert.Equal(t, int64(2), remaining[0].ID)
+}
+
+func TestPublisher_Run_WaitsForScheduledSlotsAndResumesPartialOnStartup(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := openTestStore(t)
+	sched, err := jandanpic.ParseSchedule("Asia/Shanghai", []string{"09:00", "11:00"})
+	require.NoError(t, err)
+	loc := sched.Location()
+
+	// Seed a partially sent entry (pic 1 sent, pic 2 pending) plus two normal pending entries.
+	_, err = store.Enqueue(ctx, jandan.Entry{
+		ID:   8001,
+		Text: "interrupted comic",
+		OO:   40,
+		PictureURLs: []string{
+			"https://img.wangmoyu.com/mw600/c1.jpg",
+			"https://img.wangmoyu.com/mw600/c2.jpg",
+		},
+	}, 40)
+	require.NoError(t, err)
+	seeded, err := store.SelectBatchEntries(ctx, 1)
+	require.NoError(t, err)
+	require.NoError(t, store.MarkPictureSent(ctx, seeded[0].Pictures[0].ID, "prior-1"))
+
+	_, err = store.Enqueue(ctx, jandan.Entry{
+		ID:          8002,
+		Text:        "slot-1-pic",
+		OO:          90,
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/s1.jpg"},
+	}, 90)
+	require.NoError(t, err)
+
+	_, err = store.Enqueue(ctx, jandan.Entry{
+		ID:          8003,
+		Text:        "slot-2-pic",
+		OO:          50,
+		PictureURLs: []string{"https://img.wangmoyu.com/mw600/s2.jpg"},
+	}, 50)
+	require.NoError(t, err)
+
+	// Clock starts at 08:30 Asia/Shanghai.
+	currentTime := time.Date(2026, 12, 14, 8, 30, 0, 0, loc)
+	var sleeps []time.Duration
+
+	dl := fakePictureDownloader{fn: func(context.Context, string) (jandanpic.DownloadedPicture, error) {
+		return jandanpic.DownloadedPicture{Data: []byte("ok"), Filename: "ok.jpg"}, nil
+	}}
+	client := &fakeStatusClient{}
+
+	pub := jandanpic.NewPublisher(store, dl, client, jandanpic.PublisherConfig{
+		Schedule:        sched,
+		BatchSize:       1,
+		EntryInterval:   0,
+		PictureInterval: 0,
+		Now:             func() time.Time { return currentTime },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			currentTime = currentTime.Add(d)
+			// Stop after waiting for 09:00 and 11:00 slots (when entering the 3rd wait for next day 09:00).
+			if len(sleeps) == 3 {
+				cancel()
+				return context.Canceled
+			}
+			return nil
+		},
+	})
+
+	err = pub.Run(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Startup resumed 8001 pic 2/2 immediately; 09:00 sent 8002 (higher score); 11:00 sent 8003.
+	require.Len(t, client.calls, 3)
+	assert.Equal(t, "(2/2)", client.calls[0].status)
+	assert.Equal(t, "slot-1-pic", client.calls[1].status)
+	assert.Equal(t, "slot-2-pic", client.calls[2].status)
+
+	assert.Equal(t, []time.Duration{
+		30 * time.Minute, // 08:30 -> 09:00
+		2 * time.Hour,    // 09:00 -> 11:00
+		22 * time.Hour,   // 11:00 -> next day 09:00 (canceled)
+	}, sleeps)
+}
+
+func TestPublisher_PublishBatch_MultiPictureAndLinkFallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -69,7 +223,7 @@ func TestPublisher_PublishNext_MultiPictureAndLinkFallback(t *testing.T) {
 			"https://img.wangmoyu.com/mw600/p2.gif",
 			"https://img.wangmoyu.com/mw600/p3.png",
 		},
-	})
+	}, 37)
 	require.NoError(t, err)
 	require.True(t, added)
 
@@ -91,16 +245,16 @@ func TestPublisher_PublishNext_MultiPictureAndLinkFallback(t *testing.T) {
 	var sleeps []time.Duration
 	pub := jandanpic.NewPublisher(store, dl, client, jandanpic.PublisherConfig{
 		PictureInterval: 10 * time.Second,
-		EntryInterval:   5 * time.Minute,
+		EntryInterval:   20 * time.Second,
 		Sleep: func(_ context.Context, d time.Duration) error {
 			sleeps = append(sleeps, d)
 			return nil
 		},
 	})
 
-	published, err := pub.PublishNext(ctx)
+	stats, err := pub.PublishBatch(ctx)
 	require.NoError(t, err)
-	assert.True(t, published)
+	assert.Equal(t, 1, stats.PublishedEntries)
 
 	require.Len(t, client.calls, 3)
 	assert.Equal(t, statusCall{kind: "photo", status: "(1/3) 三连漫画", filename: "pic.jpg", dataLen: 9}, client.calls[0])
@@ -109,12 +263,12 @@ func TestPublisher_PublishNext_MultiPictureAndLinkFallback(t *testing.T) {
 
 	assert.Equal(t, []time.Duration{10 * time.Second, 10 * time.Second}, sleeps)
 
-	next, err := store.NextPendingEntry(ctx)
+	remaining, err := store.SelectBatchEntries(ctx, 5)
 	require.NoError(t, err)
-	assert.Nil(t, next)
+	assert.Empty(t, remaining)
 }
 
-func TestPublisher_PublishNext_TruncatesOver140Runes(t *testing.T) {
+func TestPublisher_PublishBatch_TruncatesOver140Runes(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -129,7 +283,7 @@ func TestPublisher_PublishNext_TruncatesOver140Runes(t *testing.T) {
 			"https://img.wangmoyu.com/mw600/huge.webp",
 			"https://img.wangmoyu.com/mw600/small.jpg",
 		},
-	})
+	}, 20)
 	require.NoError(t, err)
 	require.True(t, added)
 
@@ -146,9 +300,9 @@ func TestPublisher_PublishNext_TruncatesOver140Runes(t *testing.T) {
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	})
 
-	published, err := pub.PublishNext(ctx)
+	stats, err := pub.PublishBatch(ctx)
 	require.NoError(t, err)
-	assert.True(t, published)
+	assert.Equal(t, 1, stats.PublishedEntries)
 
 	require.Len(t, client.calls, 2)
 	firstStatus := client.calls[0].status
@@ -158,7 +312,7 @@ func TestPublisher_PublishNext_TruncatesOver140Runes(t *testing.T) {
 	assert.Contains(t, firstStatus, "…")
 }
 
-func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
+func TestPublisher_PublishBatch_FanfouErrorHandling(t *testing.T) {
 	t.Parallel()
 
 	t.Run("400 bad request appends dot and retries up to 2 times", func(t *testing.T) {
@@ -170,7 +324,7 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Text:        "",
 			OO:          20,
 			PictureURLs: []string{"https://img.wangmoyu.com/mw600/dup.jpg"},
-		})
+		}, 20)
 		require.NoError(t, err)
 
 		attempts := 0
@@ -189,9 +343,9 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.NoError(t, err)
-		assert.True(t, published)
+		assert.Equal(t, 1, stats.PublishedEntries)
 		require.Len(t, client.calls, 3)
 		assert.Equal(t, "", client.calls[0].status)
 		assert.Equal(t, ".", client.calls[1].status)
@@ -207,7 +361,7 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Text:        strings.Repeat("字", 150),
 			OO:          20,
 			PictureURLs: []string{"https://img.wangmoyu.com/mw600/dup.webp"},
-		})
+		}, 20)
 		require.NoError(t, err)
 
 		fallbackURL := "https://img.wangmoyu.com/large/dup.webp"
@@ -222,10 +376,9 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.NoError(t, err)
-		assert.True(t, published)
-		// Exactly 1 initial + 2 retries = 3 attempts (no extra transient retries).
+		assert.Equal(t, 1, stats.PublishedEntries)
 		require.Len(t, client.calls, 3)
 		for _, c := range client.calls {
 			assert.LessOrEqual(t, utf8.RuneCountInString(c.status), 140)
@@ -233,9 +386,9 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 		}
 		assert.True(t, strings.Contains(client.calls[1].status, ". "+fallbackURL))
 
-		next, err := store.NextPendingEntry(ctx)
+		remaining, err := store.SelectBatchEntries(ctx, 5)
 		require.NoError(t, err)
-		assert.Nil(t, next)
+		assert.Empty(t, remaining)
 	})
 
 	t.Run("500 internal error stops retrying and marks picture uncertain", func(t *testing.T) {
@@ -247,7 +400,7 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Text:        "server flake",
 			OO:          20,
 			PictureURLs: []string{"https://img.wangmoyu.com/mw600/500.jpg"},
-		})
+		}, 20)
 		require.NoError(t, err)
 
 		client := &fakeStatusClient{fn: func(statusCall) (string, error) {
@@ -261,26 +414,33 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.NoError(t, err)
-		assert.True(t, published)
+		assert.Equal(t, 1, stats.PublishedEntries)
 		assert.Len(t, client.calls, 1)
 
-		next, err := store.NextPendingEntry(ctx)
+		remaining, err := store.SelectBatchEntries(ctx, 5)
 		require.NoError(t, err)
-		assert.Nil(t, next)
+		assert.Empty(t, remaining)
 	})
 
-	t.Run("401 auth error keeps entry pending without draining queue", func(t *testing.T) {
+	t.Run("401 auth error aborts batch and keeps entries pending", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 		store := openTestStore(t)
 		_, err := store.Enqueue(ctx, jandan.Entry{
 			ID:          7012,
-			Text:        "needs auth",
+			Text:        "needs auth 1",
 			OO:          20,
-			PictureURLs: []string{"https://img.wangmoyu.com/mw600/401.jpg"},
-		})
+			PictureURLs: []string{"https://img.wangmoyu.com/mw600/401a.jpg"},
+		}, 20)
+		require.NoError(t, err)
+		_, err = store.Enqueue(ctx, jandan.Entry{
+			ID:          7019,
+			Text:        "needs auth 2",
+			OO:          30,
+			PictureURLs: []string{"https://img.wangmoyu.com/mw600/401b.jpg"},
+		}, 30)
 		require.NoError(t, err)
 
 		client := &fakeStatusClient{fn: func(statusCall) (string, error) {
@@ -294,17 +454,17 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.Error(t, err)
-		assert.False(t, published)
+		assert.Equal(t, 0, stats.PublishedEntries)
 		var authErr *fanfou.AuthError
 		assert.ErrorAs(t, err, &authErr)
+		assert.Len(t, client.calls, 1)
 
-		stillPending, err := store.NextPendingEntry(ctx)
+		stillPending, err := store.SelectBatchEntries(ctx, 5)
 		require.NoError(t, err)
-		require.NotNil(t, stillPending)
-		assert.Equal(t, int64(7012), stillPending.ID)
-		assert.Equal(t, jandanpic.PicturePending, stillPending.Pictures[0].State)
+		require.Len(t, stillPending, 2)
+		assert.Equal(t, jandanpic.PicturePending, stillPending[0].Pictures[0].State)
 	})
 
 	t.Run("transient download error retries 3 times with exponential backoff then marks picture failed", func(t *testing.T) {
@@ -319,7 +479,7 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 				"https://img.wangmoyu.com/mw600/bad.jpg",
 				"https://img.wangmoyu.com/mw600/good.jpg",
 			},
-		})
+		}, 20)
 		require.NoError(t, err)
 
 		badAttempts := 0
@@ -343,18 +503,17 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			},
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.NoError(t, err)
-		assert.True(t, published)
-		// 1 initial attempt + 3 retries = 4 total attempts.
+		assert.Equal(t, 1, stats.PublishedEntries)
 		assert.Equal(t, 4, badAttempts)
 		assert.Equal(t, []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}, sleeps)
 		require.Len(t, client.calls, 1)
 		assert.Equal(t, "(2/2)", client.calls[0].status)
 
-		next, err := store.NextPendingEntry(ctx)
+		remaining, err := store.SelectBatchEntries(ctx, 5)
 		require.NoError(t, err)
-		assert.Nil(t, next)
+		assert.Empty(t, remaining)
 	})
 
 	t.Run("resumes partially sent multi-picture entry from first pending picture", func(t *testing.T) {
@@ -369,12 +528,12 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 				"https://img.wangmoyu.com/mw600/r1.jpg",
 				"https://img.wangmoyu.com/mw600/r2.jpg",
 			},
-		})
+		}, 30)
 		require.NoError(t, err)
 
-		entry, err := store.NextPendingEntry(ctx)
+		entries, err := store.SelectBatchEntries(ctx, 1)
 		require.NoError(t, err)
-		require.NoError(t, store.MarkPictureSent(ctx, entry.Pictures[0].ID, "already-sent"))
+		require.NoError(t, store.MarkPictureSent(ctx, entries[0].Pictures[0].ID, "already-sent"))
 
 		dl := fakePictureDownloader{fn: func(context.Context, string) (jandanpic.DownloadedPicture, error) {
 			return jandanpic.DownloadedPicture{Data: []byte("r2"), Filename: "r2.jpg"}, nil
@@ -389,9 +548,9 @@ func TestPublisher_PublishNext_FanfouErrorHandling(t *testing.T) {
 			},
 		})
 
-		published, err := pub.PublishNext(ctx)
+		stats, err := pub.PublishBatch(ctx)
 		require.NoError(t, err)
-		assert.True(t, published)
+		assert.Equal(t, 1, stats.PublishedEntries)
 		require.Len(t, client.calls, 1)
 		assert.Equal(t, "(2/2)", client.calls[0].status)
 		assert.Empty(t, sleeps)

@@ -3,13 +3,16 @@ package jandanpic
 
 import "github.com/mookrs/fanbot/internal/jandan"
 
-// Scorer decides whether a scraped Jandan Entry meets the threshold to be queued.
+// Scorer decides whether a scraped Jandan Entry meets the threshold to enter the candidate pool
+// and computes its ranking score for Batch selection.
 type Scorer interface {
 	Accept(entry jandan.Entry) bool
+	Score(entry jandan.Entry) int
 }
 
-// ThresholdScorer mirrors the legacy fanbot scoring rule:
-// accept iff len(PictureURLs) > 0, OO >= MinOO, and XX*XXWeight <= OO.
+// ThresholdScorer mirrors the legacy fanbot admission rule:
+// accept iff len(PictureURLs) > 0, OO >= MinOO, and XX*XXWeight <= OO,
+// and ranks Entries by OO - XX*XXWeight.
 type ThresholdScorer struct {
 	MinOO    int
 	XXWeight int
@@ -35,4 +38,9 @@ func (s ThresholdScorer) Accept(entry jandan.Entry) bool {
 		return false
 	}
 	return true
+}
+
+// Score computes the ranking score used to pick Top-N Entries in each Batch.
+func (s ThresholdScorer) Score(entry jandan.Entry) int {
+	return entry.OO - entry.XX*s.XXWeight
 }

@@ -25,7 +25,7 @@ fanfou:
   signature_base_url: https://api.fanfou.com
 jandan_pic:
   crawl_pages: 4
-  entry_interval: 8m
+  entry_interval: 30s
 `
 		require.NoError(t, os.WriteFile(cfgPath, []byte(raw), 0o600))
 
@@ -49,7 +49,14 @@ jandan_pic:
 		assert.Equal(t, 4, cfg.JandanPic.CrawlPages)
 		assert.Equal(t, 30*time.Minute, cfg.JandanPic.CrawlInterval)
 		assert.Equal(t, 3*time.Second, cfg.JandanPic.PageDelay)
-		assert.Equal(t, 8*time.Minute, cfg.JandanPic.EntryInterval)
+		assert.Equal(t, "Asia/Shanghai", cfg.JandanPic.Timezone)
+		assert.Equal(t, []string{
+			"02:00", "05:00",
+			"09:00", "11:00", "13:00", "15:00", "17:00", "19:00", "21:00", "23:00",
+		}, cfg.JandanPic.PublishTimes)
+		assert.Equal(t, 5, cfg.JandanPic.BatchSize)
+		assert.Equal(t, 24*time.Hour, cfg.JandanPic.CandidateTTL)
+		assert.Equal(t, 30*time.Second, cfg.JandanPic.EntryInterval)
 		assert.Equal(t, 10*time.Second, cfg.JandanPic.PictureInterval)
 		assert.Equal(t, 15, cfg.JandanPic.MinOO)
 		assert.Equal(t, 3, cfg.JandanPic.XXWeight)
@@ -67,17 +74,54 @@ jandan_pic:
 		require.NoError(t, cfg.Validate(true))
 	})
 
-	t.Run("rejects invalid intervals and thresholds", func(t *testing.T) {
-		cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
-		raw := `
-jandan_pic:
-  entry_interval: -1m
-`
-		require.NoError(t, os.WriteFile(cfgPath, []byte(raw), 0o600))
+	t.Run("rejects invalid schedule, batch size, and negative intervals", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			yaml    string
+			wantErr string
+		}{
+			{
+				name:    "negative entry_interval",
+				yaml:    "jandan_pic:\n  entry_interval: -1s\n",
+				wantErr: "entry_interval",
+			},
+			{
+				name:    "empty publish_times",
+				yaml:    "jandan_pic:\n  publish_times: []\n",
+				wantErr: "publish_times",
+			},
+			{
+				name:    "bad publish_times format",
+				yaml:    "jandan_pic:\n  publish_times: [\"25:00\"]\n",
+				wantErr: "publish time",
+			},
+			{
+				name:    "bad timezone",
+				yaml:    "jandan_pic:\n  timezone: \"Mars/Olympus\"\n",
+				wantErr: "timezone",
+			},
+			{
+				name:    "non-positive batch_size",
+				yaml:    "jandan_pic:\n  batch_size: 0\n",
+				wantErr: "batch_size",
+			},
+			{
+				name:    "negative candidate_ttl",
+				yaml:    "jandan_pic:\n  candidate_ttl: -1h\n",
+				wantErr: "candidate_ttl",
+			},
+		}
 
-		cfg, err := config.Load(cfgPath)
-		require.NoError(t, err)
-		require.ErrorContains(t, cfg.Validate(true), "entry_interval")
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
+				require.NoError(t, os.WriteFile(cfgPath, []byte(tt.yaml), 0o600))
+
+				cfg, err := config.Load(cfgPath)
+				require.NoError(t, err)
+				require.ErrorContains(t, cfg.Validate(true), tt.wantErr)
+			})
+		}
 	})
 }
 

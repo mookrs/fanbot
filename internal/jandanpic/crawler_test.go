@@ -30,7 +30,7 @@ func (f *fakeSource) LoadPage(_ context.Context, page int) (jandan.Page, error) 
 func TestCrawler_CrawlOnce(t *testing.T) {
 	t.Parallel()
 
-	t.Run("scans N pages with delay, filters by scorer, enqueues oldest first, and picks up late bloomers", func(t *testing.T) {
+	t.Run("scans N pages with delay, filters by scorer, persists scores, picks up late bloomers, and refreshes pending votes", func(t *testing.T) {
 		t.Parallel()
 		ctx := context.Background()
 		store := openTestStore(t)
@@ -42,7 +42,7 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 					TotalPages:  100,
 					Entries: []jandan.Entry{
 						{ID: 5003, OO: 10, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5003.jpg"}}, // below threshold on pass 1
-						{ID: 5002, OO: 20, XX: 1, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}},
+						{ID: 5002, OO: 20, XX: 1, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}}, // score 17
 					},
 				},
 				99: {
@@ -50,7 +50,7 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 					TotalPages:  100,
 					Entries: []jandan.Entry{
 						{ID: 5002, OO: 20, XX: 1, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5002.jpg"}}, // page-shift overlap
-						{ID: 5001, OO: 30, XX: 2, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5001.jpg"}},
+						{ID: 5001, OO: 30, XX: 2, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5001.jpg"}}, // score 24
 					},
 				},
 				98: {
@@ -58,7 +58,7 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 					TotalPages:  100,
 					Entries: []jandan.Entry{
 						{ID: 5000, OO: 15, XX: 6, PictureURLs: []string{"https://img.wangmoyu.com/mw600/5000.jpg"}}, // xx*3 > oo
-						{ID: 4999, OO: 18, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/4999.jpg"}},
+						{ID: 4999, OO: 18, XX: 0, PictureURLs: []string{"https://img.wangmoyu.com/mw600/4999.jpg"}}, // score 18
 					},
 				},
 			},
@@ -81,33 +81,26 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 		assert.Equal(t, 3, stats.PagesFetched)
 		assert.Equal(t, 3, stats.EntriesEnqueued)
 
-		// Verify FIFO order is ascending entry ID: 4999, 5001, 5002
-		var gotIDs []int64
-		for {
-			e, err := store.NextPendingEntry(ctx)
-			require.NoError(t, err)
-			if e == nil {
-				break
-			}
-			gotIDs = append(gotIDs, e.ID)
-			for _, p := range e.Pictures {
-				require.NoError(t, store.MarkPictureSent(ctx, p.ID, "ok"))
-			}
-			_, err = store.CompleteEntryIfDone(ctx, e.ID)
-			require.NoError(t, err)
-		}
-		assert.Equal(t, []int64{4999, 5001, 5002}, gotIDs)
+		// Ranked by score DESC: 5001 (24), 4999 (18), 5002 (17).
+		batch, err := store.SelectBatchEntries(ctx, 10)
+		require.NoError(t, err)
+		require.Len(t, batch, 3)
+		assert.Equal(t, []int64{5001, 4999, 5002}, []int64{batch[0].ID, batch[1].ID, batch[2].ID})
 
-		// On pass 2, entry 5003's OO rises above 15 -> must be enqueued now!
+		// On pass 2, entry 5003 crosses threshold AND pending entry 5002 explodes to OO=200!
 		src.pages[0].Entries[0].OO = 25
+		src.pages[0].Entries[1].OO = 200
+		src.pages[99].Entries[0].OO = 200
 		stats2, err := crawler.CrawlOnce(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, 1, stats2.EntriesEnqueued)
 
-		next, err := store.NextPendingEntry(ctx)
+		batch2, err := store.SelectBatchEntries(ctx, 10)
 		require.NoError(t, err)
-		require.NotNil(t, next)
-		assert.Equal(t, int64(5003), next.ID)
+		require.Len(t, batch2, 4)
+		// 5002 jumped to top with refreshed score 200 - 3 = 197, followed by 5003 (25), 5001 (24), 4999 (18).
+		assert.Equal(t, []int64{5002, 5003, 5001, 4999}, []int64{batch2[0].ID, batch2[1].ID, batch2[2].ID, batch2[3].ID})
+		assert.Equal(t, 197, batch2[0].Score)
 	})
 
 	t.Run("enqueues entries from earlier pages even if a later page fails", func(t *testing.T) {
@@ -139,9 +132,9 @@ func TestCrawler_CrawlOnce(t *testing.T) {
 		assert.Equal(t, 1, stats.PagesFetched)
 		assert.Equal(t, 1, stats.EntriesEnqueued)
 
-		next, err := store.NextPendingEntry(ctx)
+		batch, err := store.SelectBatchEntries(ctx, 5)
 		require.NoError(t, err)
-		require.NotNil(t, next)
-		assert.Equal(t, int64(6001), next.ID)
+		require.Len(t, batch, 1)
+		assert.Equal(t, int64(6001), batch[0].ID)
 	})
 }

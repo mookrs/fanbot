@@ -29,15 +29,23 @@ _Avoid_: img, media
 _Avoid_: likes, dislikes, upvotes, downvotes
 
 **Scorer**:
-根据 **Entry** 的指标（当前为 **OO** / **XX**）判断该条目是否达到发图门槛的策略接口。
+根据 **Entry** 的指标（当前为 **OO** / **XX**）判断该条目是否达到入池门槛，并计算用于批次精选排序的数值分数（当前为 `OO - XX * xx_weight`）的策略接口。
 _Avoid_: filter, validator
 
 ### 调度与存储侧
 
 **Crawler**:
-按抓取周期慢速翻页抓取煎蛋无聊图、解析 **Entry**、调用 **Scorer** 并将达标条目写入存储的组件。
+按抓取周期慢速翻页抓取煎蛋无聊图、解析 **Entry**、调用 **Scorer** 并将达标条目写入候选池（同时刷新未发条目的最新 **OO** / **XX** 与分数）的组件。
 _Avoid_: spider, fetcher
 
+**Publish Slot**:
+每日固定时刻表（`publish_times`，基于配置时区）中的一个定时发图档期。
+_Avoid_: tick, cron, trigger
+
+**Batch**:
+在单个 **Publish Slot** 触发时，从候选池按分数精选出的最多 `batch_size` 条 **Entry** 组成的集中发送单元。
+_Avoid_: group, chunk, digest
+
 **Publisher**:
-按条目间隔与图间隔从存储中顺序取出待发 **Entry**，逐张下载 **Picture** 并通过 `fango` 发布 **Status** 的组件。
+按 **Publish Slot** 定时触发，先淘汰超期候选，再从候选池精选一个 **Batch** 按批内间隔集中下载 **Picture** 并通过 `fango` 发布 **Status** 的组件。
 _Avoid_: sender, poster, worker

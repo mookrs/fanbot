@@ -118,20 +118,33 @@ func runJandanPic(args []string, stderr io.Writer) error {
 		statusClient = jandanpic.NewFanfouClient(newFanfouClient(cfg.Fanfou), cfg.Fanfou.Source)
 	}
 
+	schedule, err := jandanpic.ParseSchedule(cfg.JandanPic.Timezone, cfg.JandanPic.PublishTimes)
+	if err != nil {
+		return fmt.Errorf("invalid schedule: %w", err)
+	}
+
 	crawler := jandanpic.NewCrawler(scraper, scorer, store, jandanpic.CrawlerConfig{
 		Interval:  cfg.JandanPic.CrawlInterval,
 		Pages:     cfg.JandanPic.CrawlPages,
 		PageDelay: cfg.JandanPic.PageDelay,
 		Logger:    logger.With("component", "crawler"),
 	})
-	publisher := jandanpic.NewPublisher(store, downloader, statusClient, jandanpic.PublisherConfig{
+
+	pubCfg := jandanpic.PublisherConfig{
+		Schedule:        schedule,
+		BatchSize:       cfg.JandanPic.BatchSize,
+		CandidateTTL:    cfg.JandanPic.CandidateTTL,
 		EntryInterval:   cfg.JandanPic.EntryInterval,
 		PictureInterval: cfg.JandanPic.PictureInterval,
-		IdleInterval:    cfg.JandanPic.IdleInterval,
 		RetryDelay:      cfg.JandanPic.RetryDelay,
 		MaxRetries:      cfg.JandanPic.MaxRetries,
 		Logger:          logger.With("component", "publisher"),
-	})
+	}
+	if *dryRun {
+		pubCfg.EntryInterval = 0
+		pubCfg.PictureInterval = 0
+	}
+	publisher := jandanpic.NewPublisher(store, downloader, statusClient, pubCfg)
 
 	logger.Info("starting jandan-pic daemon",
 		"dry_run", *dryRun,
@@ -139,9 +152,45 @@ func runJandanPic(args []string, stderr io.Writer) error {
 		"crawl_interval", cfg.JandanPic.CrawlInterval,
 		"crawl_pages", cfg.JandanPic.CrawlPages,
 		"page_delay", cfg.JandanPic.PageDelay,
+		"timezone", schedule.Location().String(),
+		"publish_times", schedule.Slots(),
+		"next_slot", schedule.Next(time.Now()).Format(time.RFC3339),
+		"batch_size", cfg.JandanPic.BatchSize,
+		"candidate_ttl", cfg.JandanPic.CandidateTTL,
 		"entry_interval", cfg.JandanPic.EntryInterval,
 		"picture_interval", cfg.JandanPic.PictureInterval,
 	)
+
+	if *dryRun {
+		crawlStats, crawlErr := crawler.CrawlOnce(ctx)
+		if crawlErr != nil {
+			logger.Warn("dry-run crawl finished with error",
+				"pages", crawlStats.PagesFetched,
+				"scanned", crawlStats.EntriesScanned,
+				"accepted", crawlStats.EntriesAccepted,
+				"enqueued", crawlStats.EntriesEnqueued,
+				"error", crawlErr,
+			)
+		} else {
+			logger.Info("dry-run crawl complete",
+				"pages", crawlStats.PagesFetched,
+				"scanned", crawlStats.EntriesScanned,
+				"accepted", crawlStats.EntriesAccepted,
+				"enqueued", crawlStats.EntriesEnqueued,
+			)
+		}
+
+		batchStats, pubErr := publisher.PublishBatch(ctx)
+		if pubErr != nil {
+			return fmt.Errorf("dry-run publish batch: %w", pubErr)
+		}
+		logger.Info("dry-run publish batch complete",
+			"expired", batchStats.ExpiredEntries,
+			"selected", batchStats.SelectedEntries,
+			"published", batchStats.PublishedEntries,
+		)
+		return nil
+	}
 
 	var wg sync.WaitGroup
 	wg.Go(func() {

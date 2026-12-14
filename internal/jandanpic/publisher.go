@@ -1,11 +1,13 @@
 package jandanpic
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,53 +21,76 @@ const (
 
 	maxBadRequestRetries   = 2
 	defaultMaxRetries      = 3
-	defaultEntryInterval   = 5 * time.Minute
+	defaultBatchSize       = 5
+	defaultCandidateTTL    = 24 * time.Hour
+	defaultEntryInterval   = 20 * time.Second
 	defaultPictureInterval = 10 * time.Second
 	defaultRetryDelay      = 2 * time.Second
-	defaultIdleInterval    = 15 * time.Second
 	maxBackoffShift        = 6
 )
 
-// PublisherConfig configures pacing and retries for Publisher.
+// PublisherConfig configures scheduled Batch publishing, pacing, and retries for Publisher.
 type PublisherConfig struct {
+	Schedule        *Schedule
+	BatchSize       int
+	CandidateTTL    time.Duration
 	EntryInterval   time.Duration
 	PictureInterval time.Duration
-	IdleInterval    time.Duration
 	RetryDelay      time.Duration
 	MaxRetries      int
 	Logger          *slog.Logger
 	Sleep           SleepFunc
+	Now             func() time.Time
 }
 
-// Publisher drains pending Entries from Store in FIFO order and publishes them via StatusClient.
+// BatchStats summarizes one Batch publishing execution.
+type BatchStats struct {
+	ExpiredEntries   int64
+	SelectedEntries  int
+	PublishedEntries int
+}
+
+// Publisher triggers on daily Publish Slots, expires stale candidates, selects the highest-scored
+// Batch from Store, and publishes Entries from lowest to highest score via StatusClient.
 type Publisher struct {
 	store           Store
 	downloader      PictureDownloader
 	client          StatusClient
+	schedule        *Schedule
+	batchSize       int
+	candidateTTL    time.Duration
 	entryInterval   time.Duration
 	pictureInterval time.Duration
-	idleInterval    time.Duration
 	retryDelay      time.Duration
 	maxRetries      int
 	logger          *slog.Logger
 	sleep           SleepFunc
+	now             func() time.Time
 }
 
 // NewPublisher constructs a Publisher.
-// Explicitly configured 0s durations for PictureInterval and RetryDelay are preserved;
-// negative values fall back to defaults.
+// Explicitly configured 0 durations for CandidateTTL, EntryInterval, PictureInterval, and RetryDelay
+// are preserved; negative values fall back to defaults.
 func NewPublisher(store Store, downloader PictureDownloader, client StatusClient, cfg PublisherConfig) *Publisher {
+	sched := cfg.Schedule
+	if sched == nil {
+		sched = DefaultSchedule()
+	}
+	batchSize := cfg.BatchSize
+	if batchSize <= 0 {
+		batchSize = defaultBatchSize
+	}
+	candidateTTL := cfg.CandidateTTL
+	if candidateTTL < 0 {
+		candidateTTL = defaultCandidateTTL
+	}
 	entryInterval := cfg.EntryInterval
-	if entryInterval <= 0 {
+	if entryInterval < 0 {
 		entryInterval = defaultEntryInterval
 	}
 	pictureInterval := cfg.PictureInterval
 	if pictureInterval < 0 {
 		pictureInterval = defaultPictureInterval
-	}
-	idleInterval := cfg.IdleInterval
-	if idleInterval <= 0 {
-		idleInterval = min(defaultIdleInterval, entryInterval)
 	}
 	retryDelay := cfg.RetryDelay
 	if retryDelay < 0 {
@@ -83,32 +108,169 @@ func NewPublisher(store Store, downloader PictureDownloader, client StatusClient
 	if sleep == nil {
 		sleep = defaultSleep
 	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &Publisher{
 		store:           store,
 		downloader:      downloader,
 		client:          client,
+		schedule:        sched,
+		batchSize:       batchSize,
+		candidateTTL:    candidateTTL,
 		entryInterval:   entryInterval,
 		pictureInterval: pictureInterval,
-		idleInterval:    idleInterval,
 		retryDelay:      retryDelay,
 		maxRetries:      maxRetries,
 		logger:          logger,
 		sleep:           sleep,
+		now:             nowFn,
 	}
 }
 
-// PublishNext dequeues the oldest pending Entry and publishes all of its pending Pictures.
-// Pictures within the same Entry are separated by PictureInterval.
-// Returns (false, nil) when no pending Entry exists.
-func (p *Publisher) PublishNext(ctx context.Context) (bool, error) {
-	entry, err := p.store.NextPendingEntry(ctx)
-	if err != nil {
-		return false, fmt.Errorf("load next pending entry: %w", err)
+// ResumePartialEntries finishes any multi-picture Entries that were interrupted mid-publish
+// in a previous run. Returns the number of Entries completed.
+func (p *Publisher) ResumePartialEntries(ctx context.Context) (int, error) {
+	resumed := 0
+	for {
+		partial, err := p.store.NextPartialEntry(ctx)
+		if err != nil {
+			return resumed, fmt.Errorf("load partial entry: %w", err)
+		}
+		if partial == nil {
+			return resumed, nil
+		}
+		if resumed > 0 && p.entryInterval > 0 {
+			if err := p.sleep(ctx, p.entryInterval); err != nil {
+				return resumed, err
+			}
+		}
+		if err := p.publishEntry(ctx, partial); err != nil {
+			return resumed, err
+		}
+		resumed++
 	}
-	if entry == nil {
-		return false, nil
+}
+
+// PublishBatch expires stale candidates, finishes any partially-sent Entries, selects the
+// highest-scored Entries up to BatchSize, and publishes them from lowest to highest score
+// so the hottest Entry lands at the top of the reverse-chronological Fanfou timeline.
+func (p *Publisher) PublishBatch(ctx context.Context) (BatchStats, error) {
+	var stats BatchStats
+
+	if p.candidateTTL > 0 {
+		expired, err := p.store.ExpirePendingEntries(ctx, p.now().Add(-p.candidateTTL))
+		if err != nil {
+			return stats, fmt.Errorf("expire pending entries: %w", err)
+		}
+		stats.ExpiredEntries = expired
 	}
 
+	resumed, err := p.ResumePartialEntries(ctx)
+	stats.SelectedEntries += resumed
+	stats.PublishedEntries += resumed
+	if err != nil {
+		return stats, err
+	}
+
+	remaining := p.batchSize - resumed
+	if remaining <= 0 {
+		return stats, nil
+	}
+
+	entries, err := p.store.SelectBatchEntries(ctx, remaining)
+	if err != nil {
+		return stats, fmt.Errorf("select batch entries: %w", err)
+	}
+	if len(entries) == 0 {
+		return stats, nil
+	}
+	stats.SelectedEntries += len(entries)
+
+	// Send lowest-scored Entry of the Top-N first and highest-scored last so the hottest
+	// Entry sits at the top of followers' Fanfou timeline.
+	slices.SortFunc(entries, func(a, b *QueuedEntry) int {
+		if c := cmp.Compare(a.Score, b.Score); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	for _, entry := range entries {
+		if stats.PublishedEntries > 0 && p.entryInterval > 0 {
+			if err := p.sleep(ctx, p.entryInterval); err != nil {
+				return stats, err
+			}
+		}
+		if err := p.publishEntry(ctx, entry); err != nil {
+			return stats, err
+		}
+		stats.PublishedEntries++
+	}
+
+	return stats, nil
+}
+
+// Run resumes any interrupted multi-picture Entries on startup, then waits for each daily
+// Publish Slot and publishes one Batch per slot until ctx is canceled.
+func (p *Publisher) Run(ctx context.Context) error {
+	if resumed, err := p.ResumePartialEntries(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.logPublishError("startup partial resume failed; waiting for next publish slot", err)
+	} else if resumed > 0 {
+		p.logger.Info("resumed interrupted entries on startup", "entries", resumed)
+	}
+
+	cursor := p.now()
+	for {
+		nextSlot := p.schedule.Next(cursor)
+		now := p.now()
+		if wait := nextSlot.Sub(now); wait > 0 {
+			p.logger.Info("waiting for next publish slot",
+				"next_slot", nextSlot.Format(time.RFC3339),
+				"wait", wait.Round(time.Second),
+			)
+			if err := p.sleep(ctx, wait); err != nil {
+				return err
+			}
+		}
+
+		stats, err := p.PublishBatch(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			p.logPublishError("publish batch failed; waiting for next publish slot", err)
+		} else {
+			p.logger.Info("publish batch complete",
+				"slot", nextSlot.Format("15:04"),
+				"expired", stats.ExpiredEntries,
+				"selected", stats.SelectedEntries,
+				"published", stats.PublishedEntries,
+			)
+		}
+
+		cursor = p.now()
+		if !cursor.After(nextSlot) {
+			cursor = nextSlot
+		}
+	}
+}
+
+func (p *Publisher) logPublishError(msg string, err error) {
+	if _, isAuth := errors.AsType[*fanfou.AuthError](err); isAuth {
+		p.logger.Error("fanfou auth error; keeping remaining entries pending until next publish slot",
+			"error", err,
+		)
+		return
+	}
+	p.logger.Warn(msg, "error", err)
+}
+
+func (p *Publisher) publishEntry(ctx context.Context, entry *QueuedEntry) error {
 	processedInEntry := 0
 	for _, pic := range entry.Pictures {
 		if pic.State != PicturePending {
@@ -116,54 +278,19 @@ func (p *Publisher) PublishNext(ctx context.Context) (bool, error) {
 		}
 		if processedInEntry > 0 && p.pictureInterval > 0 {
 			if err := p.sleep(ctx, p.pictureInterval); err != nil {
-				return false, err
+				return err
 			}
 		}
 		if err := p.publishPicture(ctx, entry, pic); err != nil {
-			return false, err
+			return err
 		}
 		processedInEntry++
 	}
 
 	if _, err := p.store.CompleteEntryIfDone(ctx, entry.ID); err != nil {
-		return false, fmt.Errorf("complete entry %d: %w", entry.ID, err)
+		return fmt.Errorf("complete entry %d: %w", entry.ID, err)
 	}
-	return true, nil
-}
-
-// Run continuously publishes pending Entries paced by EntryInterval until ctx is canceled.
-func (p *Publisher) Run(ctx context.Context) error {
-	for {
-		published, err := p.PublishNext(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if _, isAuth := errors.AsType[*fanfou.AuthError](err); isAuth {
-				p.logger.Error("fanfou auth error; keeping entry pending and backing off",
-					"backoff", p.entryInterval,
-					"error", err,
-				)
-			} else {
-				p.logger.Warn("publish cycle error; backing off",
-					"backoff", p.entryInterval,
-					"error", err,
-				)
-			}
-			if err := p.sleep(ctx, p.entryInterval); err != nil {
-				return err
-			}
-			continue
-		}
-
-		wait := p.idleInterval
-		if published {
-			wait = p.entryInterval
-		}
-		if err := p.sleep(ctx, wait); err != nil {
-			return err
-		}
-	}
+	return nil
 }
 
 func (p *Publisher) publishPicture(ctx context.Context, entry *QueuedEntry, pic Picture) error {

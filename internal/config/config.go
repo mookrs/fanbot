@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/mookrs/fanbot/internal/jandanpic"
 )
 
 // Config is the top-level fanbot configuration.
@@ -30,36 +33,42 @@ type FanfouConfig struct {
 
 // JandanPicConfig holds crawler, scorer, storage, and publisher settings for jandan-pic.
 type JandanPicConfig struct {
-	DBPath        string        `yaml:"db_path"`
-	BaseURL       string        `yaml:"base_url"`
-	UserAgent     string        `yaml:"user_agent"`
-	CrawlInterval time.Duration `yaml:"crawl_interval"`
-	CrawlPages    int           `yaml:"crawl_pages"`
-	PageDelay     time.Duration `yaml:"page_delay"`
-	EntryInterval time.Duration `yaml:"entry_interval"`
+	DBPath          string        `yaml:"db_path"`
+	BaseURL         string        `yaml:"base_url"`
+	UserAgent       string        `yaml:"user_agent"`
+	CrawlInterval   time.Duration `yaml:"crawl_interval"`
+	CrawlPages      int           `yaml:"crawl_pages"`
+	PageDelay       time.Duration `yaml:"page_delay"`
+	Timezone        string        `yaml:"timezone"`
+	PublishTimes    []string      `yaml:"publish_times"`
+	BatchSize       int           `yaml:"batch_size"`
+	CandidateTTL    time.Duration `yaml:"candidate_ttl"`
+	EntryInterval   time.Duration `yaml:"entry_interval"`
 	PictureInterval time.Duration `yaml:"picture_interval"`
-	IdleInterval  time.Duration `yaml:"idle_interval"`
-	RetryDelay    time.Duration `yaml:"retry_delay"`
-	MaxRetries    int           `yaml:"max_retries"`
-	MinOO         int           `yaml:"min_oo"`
-	XXWeight      int           `yaml:"xx_weight"`
+	RetryDelay      time.Duration `yaml:"retry_delay"`
+	MaxRetries      int           `yaml:"max_retries"`
+	MinOO           int           `yaml:"min_oo"`
+	XXWeight        int           `yaml:"xx_weight"`
 }
 
 func defaultConfig() Config {
 	return Config{
 		JandanPic: JandanPicConfig{
-			DBPath:        "data/jandan_pic.db",
-			BaseURL:       "https://jandan.net",
-			CrawlInterval: 30 * time.Minute,
-			CrawlPages:    5,
-			PageDelay:     3 * time.Second,
-			EntryInterval: 5 * time.Minute,
+			DBPath:          "data/jandan_pic.db",
+			BaseURL:         "https://jandan.net",
+			CrawlInterval:   30 * time.Minute,
+			CrawlPages:      5,
+			PageDelay:       3 * time.Second,
+			Timezone:        jandanpic.DefaultTimezone,
+			PublishTimes:    slices.Clone(jandanpic.DefaultPublishTimes),
+			BatchSize:       5,
+			CandidateTTL:    24 * time.Hour,
+			EntryInterval:   20 * time.Second,
 			PictureInterval: 10 * time.Second,
-			IdleInterval:  15 * time.Second,
-			RetryDelay:    2 * time.Second,
-			MaxRetries:    3,
-			MinOO:         15,
-			XXWeight:      3,
+			RetryDelay:      2 * time.Second,
+			MaxRetries:      3,
+			MinOO:           15,
+			XXWeight:        3,
 		},
 	}
 }
@@ -139,14 +148,20 @@ func (c Config) Validate(dryRun bool) error {
 	if jp.PageDelay < 0 {
 		return errors.New("jandan_pic.page_delay must be non-negative")
 	}
-	if jp.EntryInterval <= 0 {
-		return errors.New("jandan_pic.entry_interval must be positive")
+	if _, err := jandanpic.ParseSchedule(jp.Timezone, jp.PublishTimes); err != nil {
+		return fmt.Errorf("jandan_pic schedule: %w", err)
+	}
+	if jp.BatchSize <= 0 {
+		return errors.New("jandan_pic.batch_size must be positive")
+	}
+	if jp.CandidateTTL < 0 {
+		return errors.New("jandan_pic.candidate_ttl must be non-negative")
+	}
+	if jp.EntryInterval < 0 {
+		return errors.New("jandan_pic.entry_interval must be non-negative")
 	}
 	if jp.PictureInterval < 0 {
 		return errors.New("jandan_pic.picture_interval must be non-negative")
-	}
-	if jp.IdleInterval <= 0 {
-		return errors.New("jandan_pic.idle_interval must be positive")
 	}
 	if jp.RetryDelay < 0 {
 		return errors.New("jandan_pic.retry_delay must be non-negative")

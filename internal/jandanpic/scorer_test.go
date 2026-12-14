@@ -78,3 +78,12 @@ func TestThresholdScorer_Accept(t *testing.T) {
 		})
 	}
 }
+
+func TestThresholdScorer_Score(t *testing.T) {
+	t.Parallel()
+
+	scorer := jandanpic.NewThresholdScorer(15, 3)
+	assert.Equal(t, 0, scorer.Score(jandan.Entry{OO: 15, XX: 5}))
+	assert.Equal(t, 173, scorer.Score(jandan.Entry{OO: 182, XX: 3}))
+	assert.Equal(t, 50, scorer.Score(jandan.Entry{OO: 50, XX: 0}))
+}
