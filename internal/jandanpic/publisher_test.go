@@ -555,4 +555,60 @@ func TestPublisher_PublishBatch_FanfouErrorHandling(t *testing.T) {
 		assert.Equal(t, "(2/2)", client.calls[0].status)
 		assert.Empty(t, sleeps)
 	})
+
+	t.Run("uploads cover photo with original URL appended for oversized GIF fallback", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		store := openTestStore(t)
+
+		_, err := store.Enqueue(ctx, jandan.Entry{
+			ID:          7015,
+			Text:        "超大动图",
+			OO:          40,
+			PictureURLs: []string{"https://img.wangmoyu.com/mw600/big1.gif"},
+		}, 40)
+		require.NoError(t, err)
+
+		_, err = store.Enqueue(ctx, jandan.Entry{
+			ID:          7016,
+			Text:        "",
+			OO:          50,
+			PictureURLs: []string{"https://img.wangmoyu.com/mw600/big2.gif"},
+		}, 50)
+		require.NoError(t, err)
+
+		dl := fakePictureDownloader{fn: func(_ context.Context, rawURL string) (jandanpic.DownloadedPicture, error) {
+			return jandanpic.DownloadedPicture{
+				Data:        []byte("cover-frame"),
+				Filename:    "big.gif",
+				ContentType: "image/gif",
+				FallbackURL: strings.Replace(rawURL, "/mw600/", "/large/", 1),
+				LinkOnly:    false,
+			}, nil
+		}}
+
+		client := &fakeStatusClient{}
+		pub := jandanpic.NewPublisher(store, dl, client, jandanpic.PublisherConfig{
+			EntryInterval: 0,
+			Sleep:         func(context.Context, time.Duration) error { return nil },
+		})
+
+		stats, err := pub.PublishBatch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 2, stats.PublishedEntries)
+
+		require.Len(t, client.calls, 2)
+		assert.Equal(t, statusCall{
+			kind:     "photo",
+			status:   "超大动图 https://img.wangmoyu.com/large/big1.gif",
+			filename: "big.gif",
+			dataLen:  len("cover-frame"),
+		}, client.calls[0])
+		assert.Equal(t, statusCall{
+			kind:     "photo",
+			status:   "https://img.wangmoyu.com/large/big2.gif",
+			filename: "big.gif",
+			dataLen:  len("cover-frame"),
+		}, client.calls[1])
+	})
 }

@@ -299,10 +299,7 @@ func (p *Publisher) publishPicture(ctx context.Context, entry *QueuedEntry, pic 
 		return err
 	}
 
-	fallbackURL := ""
-	if downloaded.LinkOnly {
-		fallbackURL = downloaded.FallbackURL
-	}
+	fallbackURL := downloaded.FallbackURL
 	status := formatStatus(entry.Text, pic.Seq, pic.Total, fallbackURL)
 
 	return p.deliverWithRetry(ctx, entry.ID, pic, status, fallbackURL, downloaded)

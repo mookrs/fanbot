@@ -57,7 +57,28 @@ func TestHTTPPictureDownloader_Download(t *testing.T) {
 		assert.Equal(t, "image/jpeg", pic.ContentType)
 	})
 
-	t.Run("falls back from large to mw600 when large GIF exceeds 2MB", func(t *testing.T) {
+	t.Run("downloads large GIF up to 3MiB directly without falling back", func(t *testing.T) {
+		t.Parallel()
+		var requested []string
+		gifPayload := bytes.Repeat([]byte("G"), (2<<20)+(512<<10)) // 2.5 MiB
+		hc := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+			requested = append(requested, r.URL.Path)
+			w.Header().Set("Content-Type", "image/gif")
+			w.Header().Set("Content-Length", strconv.Itoa(len(gifPayload)))
+			_, _ = w.Write(gifPayload)
+		})
+
+		dl := jandanpic.NewHTTPPictureDownloader(hc, "")
+		pic, err := dl.Download(context.Background(), "https://img.wangmoyu.com/mw600/mid.gif")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/large/mid.gif"}, requested)
+		assert.False(t, pic.LinkOnly)
+		assert.Empty(t, pic.FallbackURL)
+		assert.Len(t, pic.Data, len(gifPayload))
+		assert.Equal(t, "mid.gif", pic.Filename)
+	})
+
+	t.Run("falls back from large to mw600 cover with large URL when large GIF exceeds 3MiB", func(t *testing.T) {
 		t.Parallel()
 		var requested []string
 		smallGIF := []byte("GIF89a-small")
@@ -65,7 +86,7 @@ func TestHTTPPictureDownloader_Download(t *testing.T) {
 			requested = append(requested, r.URL.Path)
 			w.Header().Set("Content-Type", "image/gif")
 			if r.URL.Path == "/large/dance.gif" {
-				w.Header().Set("Content-Length", strconv.Itoa(3<<20))
+				w.Header().Set("Content-Length", strconv.Itoa(4<<20))
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -80,12 +101,38 @@ func TestHTTPPictureDownloader_Download(t *testing.T) {
 		assert.False(t, pic.LinkOnly)
 		assert.Equal(t, smallGIF, pic.Data)
 		assert.Equal(t, "dance.gif", pic.Filename)
+		assert.Equal(t, "https://img.wangmoyu.com/large/dance.gif", pic.FallbackURL)
+	})
+
+	t.Run("falls back from large to mw600 without URL when large JPEG exceeds 4MiB", func(t *testing.T) {
+		t.Parallel()
+		var requested []string
+		smallJPG := []byte("fake-medium-jpg")
+		hc := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
+			requested = append(requested, r.URL.Path)
+			w.Header().Set("Content-Type", "image/jpeg")
+			if r.URL.Path == "/large/big.jpg" {
+				w.Header().Set("Content-Length", strconv.Itoa(5<<20))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(smallJPG)))
+			_, _ = w.Write(smallJPG)
+		})
+
+		dl := jandanpic.NewHTTPPictureDownloader(hc, "")
+		pic, err := dl.Download(context.Background(), "https://img.wangmoyu.com/mw600/big.jpg")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/large/big.jpg", "/mw600/big.jpg"}, requested)
+		assert.False(t, pic.LinkOnly)
+		assert.Equal(t, smallJPG, pic.Data)
+		assert.Empty(t, pic.FallbackURL)
 	})
 
 	t.Run("falls back to link-only with large URL when both large and mw600 exceed size limit", func(t *testing.T) {
 		t.Parallel()
 		var requested []string
-		oversized := bytes.Repeat([]byte("x"), (2<<20)+10)
+		oversized := bytes.Repeat([]byte("x"), (3<<20)+10)
 		hc := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
 			requested = append(requested, r.URL.Path)
 			w.Header().Set("Content-Type", "image/gif")
@@ -106,7 +153,7 @@ func TestHTTPPictureDownloader_Download(t *testing.T) {
 		hc := newMockHTTPClient(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/large/only-large.gif" {
 				w.Header().Set("Content-Type", "image/gif")
-				w.Header().Set("Content-Length", strconv.Itoa(3<<20))
+				w.Header().Set("Content-Length", strconv.Itoa(4<<20))
 				w.WriteHeader(http.StatusOK)
 				return
 			}

@@ -17,11 +17,14 @@ import (
 const (
 	// MaxStaticPhotoBytes is Fanfou's size limit for JPEG/PNG Photo uploads (4 MiB).
 	MaxStaticPhotoBytes = 4 << 20
-	// MaxGIFPhotoBytes is Fanfou's size limit for GIF Photo uploads (2 MiB).
-	MaxGIFPhotoBytes = 2 << 20
+	// MaxGIFPhotoBytes is Fanfou's size limit for GIF Photo uploads (3 MiB).
+	MaxGIFPhotoBytes = 3 << 20
 )
 
 // DownloadedPicture is the result of downloading a Picture for publishing.
+// When LinkOnly is true, FallbackURL is sent as a text-only Status.
+// When LinkOnly is false and FallbackURL is non-empty (e.g. an oversized GIF whose /mw600/
+// thumbnail is a static preview), the Photo is uploaded with FallbackURL appended to the Status.
 type DownloadedPicture struct {
 	Data        []byte
 	Filename    string
@@ -65,7 +68,9 @@ const (
 )
 
 // Download tries /large/ first; on oversize (or 404 when a /mw600/ variant exists),
-// it falls back to /mw600/. If still oversized or unsupported MIME, it returns LinkOnly=true.
+// it falls back to /mw600/. For an oversized GIF, /mw600/ thumbnails are static previews,
+// so FallbackURL is populated with the /large/ URL to attach alongside the preview Photo.
+// If still oversized or unsupported MIME, it returns LinkOnly=true.
 func (d *HTTPPictureDownloader) Download(ctx context.Context, rawURL string) (DownloadedPicture, error) {
 	largeURL := jandan.LargePictureURL(rawURL)
 	mediumURL := jandan.MediumPictureURL(rawURL)
@@ -91,6 +96,9 @@ func (d *HTTPPictureDownloader) Download(ctx context.Context, rawURL string) (Do
 			}
 			switch medOutcome {
 			case outcomeAccepted:
+				if outcome == outcomeOversized && res.ContentType == "image/gif" {
+					medRes.FallbackURL = largeURL
+				}
 				return medRes, nil
 			case outcomeOversized, outcomeUnsupported:
 				fallback := largeURL
